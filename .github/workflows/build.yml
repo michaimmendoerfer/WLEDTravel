@@ -1,13 +1,12 @@
 name: WLED Build
 
 # Only included into other workflows
+
 on:
-  workflow_call:
-    inputs:
-      release:
-        description: 'Build the release env matrix (uses .github/platformio_release.ini.template)'
-        type: boolean
-        default: false
+  workflow_dispatch:
+  push:
+    branches:
+      - main
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
