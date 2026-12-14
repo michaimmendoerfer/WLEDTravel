@@ -36,6 +36,7 @@ class TravelMapUsermod : public Usermod {
     int8_t oledScl = 22;
     uint16_t defaultStepDelayMs = 120;
     uint16_t subrouteHoldMs = 4000;
+    uint32_t endLoopDelayMs = 300000; // 5 Minuten am Ende der Route bis Neustart
     String csvPath = "/route.csv";
 
     // --- Laufzeitvariablen ---
@@ -44,11 +45,17 @@ class TravelMapUsermod : public Usermod {
     std::vector<RoutePoint> route;
 
     int currentIdx = -1;
-    int litMaxIdx = -1; // Alle Pixel von 0..litMaxIdx leuchten dauerhaft
+    int litMaxIdx = -1;
     PlayMode playMode = MODE_IDLE;
     int direction = 1; // 1 = vorwaerts, -1 = rueckwaerts
     unsigned long lastStepTime = 0;
     bool holdingSubroute = false;
+    bool holdingEnd = false;
+
+    // --- WLED Effekt-Steuerung (Effect-Tab) ---
+    static TravelMapUsermod* instance;
+    bool effectActive = false;
+    unsigned long lastEffectCall = 0;
 
     // --- Button-Zustandsautomat ---
     struct BtnState {
@@ -191,20 +198,33 @@ class TravelMapUsermod : public Usermod {
       f.close();
     }
 
+    // Farben aus dem WLED-Farbwaehler (Hauptsegment 0):
+    // colors[0] = Fx (Staedte / Orte)
+    // colors[1] = Bg (normale Streckenpixel)
+    // Unbenutzte Pixel = Schwarz (0)
+    uint32_t getPointColor(const RoutePoint& rp) {
+      Segment& seg = strip.getMainSegment();
+      uint32_t fxColor = seg.colors[0];
+      uint32_t bgColor = seg.colors[1];
+
+      // Fallback falls Bg im Farbwaehler noch auf Schwarz steht
+      if ((bgColor & 0x00FFFFFF) == 0 && (fxColor & 0x00FFFFFF) == 0) {
+        fxColor = RGBW32(255, 0, 0, 0);
+        bgColor = RGBW32(255, 255, 255, 0);
+      }
+
+      if (rp.place.length() > 0) {
+        return fxColor;
+      }
+      return bgColor;
+    }
+
     void clearAllLeds() {
       for (uint16_t i = 0; i < strip.getLengthTotal(); i++) {
         strip.setPixelColor(i, 0);
       }
     }
 
-    uint32_t getPointColor(const RoutePoint& rp) {
-      if (rp.place.length() > 0) {
-        return RGBW32(255, 0, 0, 0);
-      }
-      return RGBW32(255, 255, 255, 0);
-    }
-
-    // Zeichnet alle LEDs bis maxIdx und zeigt OLED-Daten fuer oledIdx
     void renderRouteState(int maxIdx, int oledIdx) {
       clearAllLeds();
       if (maxIdx >= 0 && maxIdx < (int)route.size()) {
@@ -214,7 +234,9 @@ class TravelMapUsermod : public Usermod {
           }
         }
       }
-      strip.show();
+      if (!effectActive) {
+        strip.show();
+      }
       updateOled(oledIdx);
     }
 
@@ -225,8 +247,21 @@ class TravelMapUsermod : public Usermod {
           strip.setPixelColor(route[targetIdx].led, getPointColor(route[targetIdx]));
         }
       }
-      strip.show();
+      if (!effectActive) {
+        strip.show();
+      }
       updateOled(targetIdx);
+    }
+
+    // Berechnet die Schrittdauer abhaengig vom WLED-Speed-Regler (0..255, Mitte 128 = 1.0x)
+    uint32_t getScaledStepDelay(uint16_t baseMs) {
+      uint8_t spd = strip.getMainSegment().speed;
+      if (spd == 0) spd = 1;
+      // spd = 128 -> Faktor 1.0 | spd = 255 -> ~0.25x (schneller) | spd = 1 -> ~4.0x (langsamer)
+      float factor = 128.0f / (float)spd;
+      if (factor < 0.15f) factor = 0.15f;
+      if (factor > 8.0f) factor = 8.0f;
+      return (uint32_t)(baseMs * factor);
     }
 
     void startBuildupEffect(int dir = 1) {
@@ -236,6 +271,7 @@ class TravelMapUsermod : public Usermod {
       direction = (dir >= 0) ? 1 : -1;
       playMode = MODE_BUILDUP_PAUSE;
       holdingSubroute = false;
+      holdingEnd = false;
 
       if (direction > 0) {
         currentIdx = -1;
@@ -254,6 +290,7 @@ class TravelMapUsermod : public Usermod {
 
       playMode = MODE_IDLE;
       holdingSubroute = false;
+      holdingEnd = false;
       char todayBuf[16];
       snprintf(todayBuf, sizeof(todayBuf), "%02d.%02d.%04d", day(localTime), month(localTime), year(localTime));
       String todayStr(todayBuf);
@@ -285,12 +322,12 @@ class TravelMapUsermod : public Usermod {
     }
 
     void triggerAction(int dir, uint8_t actionType) {
-      // actionType: 1 = Short (Subroute), 2 = Long (Buildup mit Etappen-Pause), 3 = Double (Today)
       if (route.empty()) loadCsv();
       if (route.empty()) return;
 
       direction = dir;
       holdingSubroute = false;
+      holdingEnd = false;
 
       if (actionType == 3) {
         jumpToToday(dir);
@@ -358,16 +395,46 @@ class TravelMapUsermod : public Usermod {
       }
     }
 
+    // --- WLED Effekt-Callback (wird von der WLED Effekt-Engine zyklisch gerufen) ---
+    static uint16_t mode_travel_map(void) {
+      if (instance == nullptr) return 350;
+      instance->lastEffectCall = millis();
+
+      if (!instance->effectActive) {
+        instance->effectActive = true;
+        instance->startBuildupEffect(1);
+      }
+
+      // WLED Effekt-Loop aktualisiert das Segment kontinuierlich mit aktuellen Fx/Bg-Farben
+      instance->renderRouteState(instance->litMaxIdx, instance->currentIdx);
+      return FRAMETIME;
+    }
+
   public:
+    TravelMapUsermod() {
+      instance = this;
+    }
+
     void setup() {
       loadCsv();
       if (fwdBtnPin >= 0) { pinMode(fwdBtnPin, INPUT_PULLUP); btnFwd.pin = fwdBtnPin; }
       if (revBtnPin >= 0) { pinMode(revBtnPin, INPUT_PULLUP); btnRev.pin = revBtnPin; }
       initOled();
+
+      // Effekt in der WLED-Effektliste registrieren
+      // Syntax: "Effektname@Slider1,Slider2;Farbe1(Fx),Farbe2(Bg)"
+      strip.addEffect(255, &TravelMapUsermod::mode_travel_map, PSTR("Travel Map@Geschwindigkeit;Stadt (Fx),Route (Bg)"));
     }
 
     void loop() {
       if (!enabled) return;
+
+      // Pruefen, ob der WLED-Effekt im UI wieder deaktiviert/gewechselt wurde
+      if (effectActive && (millis() - lastEffectCall > 500)) {
+        effectActive = false;
+        holdingEnd = false;
+        playMode = MODE_IDLE;
+      }
 
       handleButton(btnFwd, 1);
       handleButton(btnRev, -1);
@@ -376,20 +443,38 @@ class TravelMapUsermod : public Usermod {
 
       unsigned long now = millis();
 
-      // --- Effekt: Teilroute sukzessive aufbauen -> verharren -> naechste Teilroute ---
+      // --- Effekt: Teilroute sukzessive aufbauen -> kurz pausieren -> naechste -> am Ende 5 Min warten -> Neustart ---
       if (playMode == MODE_BUILDUP_PAUSE) {
+        if (holdingEnd) {
+          if (now - lastStepTime < endLoopDelayMs) return;
+          // Nach 5 Minuten komplett neu von vorne starten
+          holdingEnd = false;
+          holdingSubroute = false;
+          if (direction > 0) {
+            currentIdx = -1;
+            litMaxIdx = -1;
+          } else {
+            currentIdx = (int)route.size();
+            litMaxIdx = (int)route.size() - 1;
+          }
+          lastStepTime = 0;
+          renderRouteState(litMaxIdx, currentIdx);
+          return;
+        }
+
         if (holdingSubroute) {
           if (now - lastStepTime < subrouteHoldMs) return;
           holdingSubroute = false;
           lastStepTime = now;
         } else {
-          uint16_t wait = (currentIdx >= 0 && currentIdx < (int)route.size()) ? route[currentIdx].pauseMs : 0;
+          uint16_t baseWait = (currentIdx >= 0 && currentIdx < (int)route.size()) ? route[currentIdx].pauseMs : 0;
+          uint32_t wait = getScaledStepDelay(baseWait);
           if (lastStepTime != 0 && (now - lastStepTime < wait)) return;
           lastStepTime = now;
 
           int nextIdx = currentIdx + direction;
           if (nextIdx < 0 || nextIdx >= (int)route.size()) {
-            playMode = MODE_IDLE;
+            holdingEnd = true;
             return;
           }
 
@@ -408,7 +493,8 @@ class TravelMapUsermod : public Usermod {
                                  (direction < 0 && currentIdx == 0);
 
           if (isLastOverall) {
-            playMode = MODE_IDLE;
+            // Am Ende der kompletten Route 5 Minuten verharren, dann Neustart
+            holdingEnd = true;
           } else if (reachedBoundary) {
             holdingSubroute = true;
           }
@@ -417,10 +503,11 @@ class TravelMapUsermod : public Usermod {
       }
 
       // --- Einzelschritt / Teilroute (Shortpress) oder Endlos ---
-      uint16_t wait = defaultStepDelayMs;
+      uint16_t baseWait = defaultStepDelayMs;
       if (currentIdx >= 0 && currentIdx < (int)route.size()) {
-        wait = route[currentIdx].pauseMs;
+        baseWait = route[currentIdx].pauseMs;
       }
+      uint32_t wait = getScaledStepDelay(baseWait);
 
       if (now - lastStepTime < wait) return;
       lastStepTime = now;
@@ -477,6 +564,7 @@ class TravelMapUsermod : public Usermod {
           direction = (dir >= 0) ? 1 : -1;
           playMode = MODE_INFINITE;
           holdingSubroute = false;
+          holdingEnd = false;
           lastStepTime = 0;
         } else if (m == "today") {
           jumpToToday(dir);
@@ -496,6 +584,7 @@ class TravelMapUsermod : public Usermod {
       top[FPSTR("OLEDSclGPIO")] = oledScl;
       top[FPSTR("StandardSchrittMs")] = defaultStepDelayMs;
       top[FPSTR("TeilroutenPauseMs")] = subrouteHoldMs;
+      top[FPSTR("EndeNeustartMs")] = endLoopDelayMs;
       top[FPSTR("CSVPfad")] = csvPath;
     }
 
@@ -511,6 +600,7 @@ class TravelMapUsermod : public Usermod {
       oledScl            = top[FPSTR("OLEDSclGPIO")] | oledScl;
       defaultStepDelayMs = top[FPSTR("StandardSchrittMs")] | defaultStepDelayMs;
       subrouteHoldMs     = top[FPSTR("TeilroutenPauseMs")] | subrouteHoldMs;
+      endLoopDelayMs     = top[FPSTR("EndeNeustartMs")] | endLoopDelayMs;
       csvPath            = top[FPSTR("CSVPfad")] | csvPath;
 
       if (fwdBtnPin >= 0) { pinMode(fwdBtnPin, INPUT_PULLUP); btnFwd.pin = fwdBtnPin; }
@@ -524,3 +614,5 @@ class TravelMapUsermod : public Usermod {
       return USERMOD_ID_EXAMPLE;
     }
 };
+
+TravelMapUsermod* TravelMapUsermod::instance = nullptr;
