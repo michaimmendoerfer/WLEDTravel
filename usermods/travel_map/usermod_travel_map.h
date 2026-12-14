@@ -81,14 +81,11 @@ class TravelMapUsermod : public Usermod {
       return (s == "1" || s == "true" || s == "ja" || s == "yes");
     }
 
-    // Wandelt z. B. "-274.705" / "1.530.260" (Tausenderpunkte ohne Dezimalpunkt) in "-27.4705" / "153.0260" um
     String normalizeCoord(String s) {
       s.trim();
       if (s.length() == 0) return "";
       s.replace("\xC2\xB0", String((char)248));
 
-      // Falls mehr als ein Punkt enthalten ist oder genau 3 Nachkommastellen ohne echtes Gradzeichen vorliegen:
-      // Punkte entfernen und als Ganzzahl mit 4 Nachkommastellen formatieren
       int firstDot = s.indexOf('.');
       int secondDot = (firstDot >= 0) ? s.indexOf('.', firstDot + 1) : -1;
       bool looksLikeGermanThousands = (secondDot >= 0) ||
@@ -187,7 +184,6 @@ class TravelMapUsermod : public Usermod {
       while (f.available()) {
         String line = f.readStringUntil('\n');
         line.trim();
-        // UTF-8 BOM entfernen falls vorhanden
         if (line.startsWith("\xEF\xBB\xBF")) {
           line.remove(0, 3);
         }
@@ -203,7 +199,6 @@ class TravelMapUsermod : public Usermod {
           if (lower.startsWith("id") || lower.indexOf("lednummer") >= 0) continue;
         }
 
-        // 0:ID | 1:LedNummer | 2:Datum | 3:Ortsname | 4:istStart | 5:istEnde | 6:Laengengrad | 7:Breitengrad | 8:Pause
         int p[8];
         int lastPos = -1;
         bool valid = true;
@@ -216,7 +211,6 @@ class TravelMapUsermod : public Usermod {
 
         RoutePoint rp;
         rp.id      = (uint16_t)line.substring(0, p[0]).toInt();
-        // 1-basierte LedNummer aus CSV (1..N) auf 0-basierten WLED-Index (0..N-1) umrechnen
         int rawLed = line.substring(p[0] + 1, p[1]).toInt();
         rp.led     = (rawLed > 0) ? (uint16_t)(rawLed - 1) : 0;
 
@@ -241,9 +235,12 @@ class TravelMapUsermod : public Usermod {
       uint32_t fxColor = seg.colors[0];
       uint32_t bgColor = seg.colors[1];
 
-      if ((bgColor & 0x00FFFFFF) == 0 && (fxColor & 0x00FFFFFF) == 0) {
-        fxColor = RGBW32(255, 0, 0, 0);
-        bgColor = RGBW32(255, 255, 255, 0);
+      // Falls Fx oder Bg im Farbwaehler noch auf Schwarz (0) stehen, sinnvolle Standardfarben nutzen
+      if ((fxColor & 0x00FFFFFF) == 0) {
+        fxColor = RGBW32(255, 0, 0, 0);     // Staedte: Rot
+      }
+      if ((bgColor & 0x00FFFFFF) == 0) {
+        bgColor = RGBW32(255, 255, 255, 0); // Route: Weiss
       }
 
       if (rp.place.length() > 0) {
@@ -258,31 +255,36 @@ class TravelMapUsermod : public Usermod {
       }
     }
 
-    void renderRouteState(int maxIdx, int oledIdx) {
+    // Schreibt die Pixel immer direkt in den LED-Buffer.
+    // Wenn WLED im Effekt-Modus laeuft, ruft WLED selbst strip.show() direkt nach mode_travel_map() auf.
+    // Im Button-Modus (wenn ein anderer Effekt wie Solid aktiv ist) rufen wir strip.show() auf.
+    void applyLedsToStrip(int maxIdx, bool singleOnly) {
       clearAllLeds();
       if (maxIdx >= 0 && maxIdx < (int)route.size()) {
-        for (int i = 0; i <= maxIdx; i++) {
-          if (route[i].led < strip.getLengthTotal()) {
-            strip.setPixelColor(route[i].led, getPointColor(route[i]));
+        if (singleOnly) {
+          if (route[maxIdx].led < strip.getLengthTotal()) {
+            strip.setPixelColor(route[maxIdx].led, getPointColor(route[maxIdx]));
+          }
+        } else {
+          for (int i = 0; i <= maxIdx; i++) {
+            if (route[i].led < strip.getLengthTotal()) {
+              strip.setPixelColor(route[i].led, getPointColor(route[i]));
+            }
           }
         }
       }
       if (!effectActive) {
         strip.show();
       }
+    }
+
+    void renderRouteState(int maxIdx, int oledIdx) {
+      applyLedsToStrip(maxIdx, false);
       updateOled(oledIdx);
     }
 
     void renderSinglePixel(int targetIdx) {
-      clearAllLeds();
-      if (targetIdx >= 0 && targetIdx < (int)route.size()) {
-        if (route[targetIdx].led < strip.getLengthTotal()) {
-          strip.setPixelColor(route[targetIdx].led, getPointColor(route[targetIdx]));
-        }
-      }
-      if (!effectActive) {
-        strip.show();
-      }
+      applyLedsToStrip(targetIdx, true);
       updateOled(targetIdx);
     }
 
@@ -299,25 +301,40 @@ class TravelMapUsermod : public Usermod {
       if (route.empty()) loadCsv();
       if (route.empty()) return;
 
+      // WLED einschalten falls es noch auf "Off" (bri == 0) steht
+      if (bri == 0) {
+        bri = 180;
+        stateUpdated(CALL_MODE_DIRECT_CHANGE);
+      }
+
       direction = (dir >= 0) ? 1 : -1;
       playMode = MODE_BUILDUP_PAUSE;
       holdingSubroute = false;
       holdingEnd = false;
 
       if (direction > 0) {
-        currentIdx = -1;
-        litMaxIdx = -1;
+        // Direkt mit dem allerersten Pixel starten statt komplett dunkel zu warten
+        currentIdx = 0;
+        litMaxIdx = 0;
+        if (route[0].isEnd && route.size() > 1) {
+          holdingSubroute = true;
+        }
       } else {
-        currentIdx = (int)route.size();
+        currentIdx = (int)route.size() - 1;
         litMaxIdx = (int)route.size() - 1;
       }
-      lastStepTime = 0;
+      lastStepTime = millis();
       renderRouteState(litMaxIdx, currentIdx);
     }
 
     void jumpToToday(int dir) {
       if (route.empty()) loadCsv();
       if (route.empty()) return;
+
+      if (bri == 0) {
+        bri = 180;
+        stateUpdated(CALL_MODE_DIRECT_CHANGE);
+      }
 
       playMode = MODE_IDLE;
       holdingSubroute = false;
@@ -355,6 +372,11 @@ class TravelMapUsermod : public Usermod {
     void triggerAction(int dir, uint8_t actionType) {
       if (route.empty()) loadCsv();
       if (route.empty()) return;
+
+      if (bri == 0) {
+        bri = 180;
+        stateUpdated(CALL_MODE_DIRECT_CHANGE);
+      }
 
       direction = dir;
       holdingSubroute = false;
@@ -435,7 +457,7 @@ class TravelMapUsermod : public Usermod {
         instance->startBuildupEffect(1);
       }
 
-      instance->renderRouteState(instance->litMaxIdx, instance->currentIdx);
+      instance->applyLedsToStrip(instance->litMaxIdx, false);
     }
 
   public:
@@ -464,6 +486,13 @@ class TravelMapUsermod : public Usermod {
       handleButton(btnFwd, 1);
       handleButton(btnRev, -1);
 
+      // Wichtig: Wenn WLED einen Standard-Effekt (z.B. Solid mit Schwarz) aktiv hat,
+      // ueberschreibt WLED den Strip zyklisch. Deshalb zeichnen wir unseren Zustand im Idle nach.
+      if (!effectActive && playMode == MODE_IDLE && litMaxIdx >= 0 && !route.empty()) {
+        applyLedsToStrip(litMaxIdx, false);
+        return;
+      }
+
       if (playMode == MODE_IDLE || route.empty()) return;
 
       unsigned long now = millis();
@@ -474,15 +503,7 @@ class TravelMapUsermod : public Usermod {
           if (now - lastStepTime < endLoopDelayMs) return;
           holdingEnd = false;
           holdingSubroute = false;
-          if (direction > 0) {
-            currentIdx = -1;
-            litMaxIdx = -1;
-          } else {
-            currentIdx = (int)route.size();
-            litMaxIdx = (int)route.size() - 1;
-          }
-          lastStepTime = 0;
-          renderRouteState(litMaxIdx, currentIdx);
+          startBuildupEffect(direction);
           return;
         }
 
@@ -556,8 +577,6 @@ class TravelMapUsermod : public Usermod {
         if (direction > 0) {
           litMaxIdx = currentIdx;
           renderRouteState(litMaxIdx, currentIdx);
-          // WICHTIG: Ist dieser Schritt sowohl Start als auch Ende einer 1-Pixel-Etappe (istStart=1, istEnde=1),
-          // stoppt er hier wie gewuenscht.
           if (route[currentIdx].isEnd) {
             playMode = MODE_IDLE;
           }
@@ -634,13 +653,18 @@ class TravelMapUsermod : public Usermod {
       return true;
     }
 
-    // Statusanzeige unter WLED -> Info (zeigt sofort, ob CSV geladen wurde und wie viele Zeilen erkannt wurden)
     void addToJsonInfo(JsonObject& root) {
       JsonObject user = root[FPSTR("u")];
       if (user.isNull()) user = root.createNestedObject(FPSTR("u"));
 
       JsonArray countArr = user.createNestedArray(FPSTR("TravelMap Punkte"));
       countArr.add(route.size());
+
+      JsonArray modeArr = user.createNestedArray(FPSTR("TravelMap Status"));
+      if (playMode == MODE_IDLE) modeArr.add("Bereit (Idle)");
+      else if (playMode == MODE_SUBROUTE) modeArr.add("Teilroute aktiv");
+      else if (playMode == MODE_BUILDUP_PAUSE) modeArr.add(holdingEnd ? "Ende-Pause (5m)" : (holdingSubroute ? "Etappen-Pause" : "Aufbau laeuft"));
+      else modeArr.add("Endlos");
 
       if (currentIdx >= 0 && currentIdx < (int)route.size()) {
         JsonArray posArr = user.createNestedArray(FPSTR("TravelMap Aktiv"));
