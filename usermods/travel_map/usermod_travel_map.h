@@ -1,4 +1,3 @@
-
 #pragma once
 #include "wled.h"
 #include <vector>
@@ -7,19 +6,22 @@
 #include <Adafruit_SSD1306.h>
 
 struct RoutePoint {
+  uint16_t id;
+  uint16_t led;
   String date;
   String place;
   bool isStart;
   bool isEnd;
-  float lon;
-  float lat;
-  uint16_t led;
+  String lon;
+  String lat;
+  uint16_t pauseMs;
 };
 
 enum PlayMode {
   MODE_IDLE,
   MODE_SUBROUTE,
-  MODE_INFINITE
+  MODE_INFINITE,
+  MODE_BUILDUP_PAUSE
 };
 
 class TravelMapUsermod : public Usermod {
@@ -31,8 +33,8 @@ class TravelMapUsermod : public Usermod {
     bool oledEnabled = true;
     int8_t oledSda = 21;
     int8_t oledScl = 22;
-    uint16_t stepDelayMs = 120;
-    uint16_t stopDelayMs = 800;
+    uint16_t defaultStepDelayMs = 120;
+    uint16_t subrouteHoldMs = 4000;
     String csvPath = "/route.csv";
 
     // --- Laufzeitvariablen ---
@@ -41,9 +43,11 @@ class TravelMapUsermod : public Usermod {
     std::vector<RoutePoint> route;
 
     int currentIdx = -1;
+    int litMaxIdx = -1; // Alle Pixel von 0..litMaxIdx leuchten dauerhaft
     PlayMode playMode = MODE_IDLE;
     int direction = 1; // 1 = vorwaerts, -1 = rueckwaerts
     unsigned long lastStepTime = 0;
+    bool holdingSubroute = false;
 
     // --- Button-Zustandsautomat ---
     struct BtnState {
@@ -69,6 +73,12 @@ class TravelMapUsermod : public Usermod {
       return (s == "1" || s == "true" || s == "ja" || s == "yes");
     }
 
+    String formatCoordForOled(String s) {
+      s.trim();
+      s.replace("\xC2\xB0", String((char)248));
+      return s;
+    }
+
     void initOled() {
       if (display != nullptr) {
         delete display;
@@ -81,6 +91,7 @@ class TravelMapUsermod : public Usermod {
       display = new Adafruit_SSD1306(128, 64, &Wire, -1);
       if (display->begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
         oledReady = true;
+        display->cp437(true);
         display->clearDisplay();
         display->setTextColor(SSD1306_WHITE);
         display->setTextSize(1);
@@ -115,11 +126,11 @@ class TravelMapUsermod : public Usermod {
 
       display->setCursor(0, 32);
       display->print("Lon:   ");
-      display->println(p.lon, 4);
+      display->println(p.lon.length() > 0 ? formatCoordForOled(p.lon) : "-");
 
       display->setCursor(0, 46);
       display->print("Lat:   ");
-      display->println(p.lat, 4);
+      display->println(p.lat.length() > 0 ? formatCoordForOled(p.lat) : "-");
 
       display->display();
     }
@@ -132,6 +143,8 @@ class TravelMapUsermod : public Usermod {
       if (!f) return;
 
       bool firstLine = true;
+      char sep = ';';
+
       while (f.available()) {
         String line = f.readStringUntil('\n');
         line.trim();
@@ -139,27 +152,39 @@ class TravelMapUsermod : public Usermod {
 
         if (firstLine) {
           firstLine = false;
-          if (line.startsWith("Datum") || line.startsWith("datum")) continue;
+          if (line.indexOf(';') < 0 && line.indexOf(',') >= 0) {
+            sep = ',';
+          }
+          String lower = line;
+          lower.toLowerCase();
+          if (lower.startsWith("id") || lower.indexOf("lednummer") >= 0) continue;
         }
 
-        int p[6];
+        // 0:ID | 1:LedNummer | 2:Datum | 3:Ortsname | 4:istStart | 5:istEnde | 6:Laengengrad | 7:Breitengrad | 8:Pause
+        int p[8];
         int lastPos = -1;
         bool valid = true;
-        for (int i = 0; i < 6; i++) {
-          p[i] = line.indexOf(';', lastPos + 1);
+        for (int i = 0; i < 8; i++) {
+          p[i] = line.indexOf(sep, lastPos + 1);
           if (p[i] < 0) { valid = false; break; }
           lastPos = p[i];
         }
         if (!valid) continue;
 
         RoutePoint rp;
-        rp.date    = line.substring(0, p[0]); rp.date.trim();
-        rp.place   = line.substring(p[0] + 1, p[1]); rp.place.trim();
-        rp.isStart = parseBool(line.substring(p[1] + 1, p[2]));
-        rp.isEnd   = parseBool(line.substring(p[2] + 1, p[3]));
-        rp.lon     = line.substring(p[3] + 1, p[4]).toFloat();
-        rp.lat     = line.substring(p[4] + 1, p[5]).toFloat();
-        rp.led     = (uint16_t)line.substring(p[5] + 1).toInt();
+        rp.id      = (uint16_t)line.substring(0, p[0]).toInt();
+        rp.led     = (uint16_t)line.substring(p[0] + 1, p[1]).toInt();
+        rp.date    = line.substring(p[1] + 1, p[2]); rp.date.trim();
+        rp.place   = line.substring(p[2] + 1, p[3]); rp.place.trim();
+        rp.isStart = parseBool(line.substring(p[3] + 1, p[4]));
+        rp.isEnd   = parseBool(line.substring(p[4] + 1, p[5]));
+        rp.lon     = line.substring(p[5] + 1, p[6]); rp.lon.trim();
+        rp.lat     = line.substring(p[6] + 1, p[7]); rp.lat.trim();
+
+        String pauseStr = line.substring(p[7] + 1);
+        pauseStr.trim();
+        rp.pauseMs = pauseStr.length() > 0 ? (uint16_t)pauseStr.toInt() : defaultStepDelayMs;
+
         route.push_back(rp);
       }
       f.close();
@@ -172,24 +197,24 @@ class TravelMapUsermod : public Usermod {
     }
 
     uint32_t getPointColor(const RoutePoint& rp) {
-      // Wenn Ort angegeben -> Rot, sonst Weiss
       if (rp.place.length() > 0) {
         return RGBW32(255, 0, 0, 0);
       }
       return RGBW32(255, 255, 255, 0);
     }
 
-    void renderUpTo(int targetIdx) {
+    // Zeichnet alle LEDs bis maxIdx und zeigt OLED-Daten fuer oledIdx
+    void renderRouteState(int maxIdx, int oledIdx) {
       clearAllLeds();
-      if (targetIdx >= 0 && targetIdx < (int)route.size()) {
-        for (int i = 0; i <= targetIdx; i++) {
+      if (maxIdx >= 0 && maxIdx < (int)route.size()) {
+        for (int i = 0; i <= maxIdx; i++) {
           if (route[i].led < strip.getLengthTotal()) {
             strip.setPixelColor(route[i].led, getPointColor(route[i]));
           }
         }
       }
       strip.show();
-      updateOled(targetIdx);
+      updateOled(oledIdx);
     }
 
     void renderSinglePixel(int targetIdx) {
@@ -203,11 +228,40 @@ class TravelMapUsermod : public Usermod {
       updateOled(targetIdx);
     }
 
+    // Sucht den Start-Index der Teilroute, die idx enthaelt (oder davor liegt)
+    int findSubrouteStartBefore(int idx) {
+      for (int i = idx; i >= 0; i--) {
+        if (route[i].isStart) return i;
+      }
+      return 0;
+    }
+
+    void startBuildupEffect(int dir = 1) {
+      if (route.empty()) loadCsv();
+      if (route.empty()) return;
+
+      direction = (dir >= 0) ? 1 : -1;
+      playMode = MODE_BUILDUP_PAUSE;
+      holdingSubroute = false;
+
+      if (direction > 0) {
+        currentIdx = -1;
+        litMaxIdx = -1;
+      } else {
+        // Rueckwaerts: gesamte Route leuchtet anfangs, baut sich etappenweise ab
+        currentIdx = (int)route.size();
+        litMaxIdx = (int)route.size() - 1;
+      }
+      lastStepTime = 0;
+      renderRouteState(litMaxIdx, currentIdx);
+    }
+
     void jumpToToday(int dir) {
       if (route.empty()) loadCsv();
       if (route.empty()) return;
 
       playMode = MODE_IDLE;
+      holdingSubroute = false;
       char todayBuf[16];
       snprintf(todayBuf, sizeof(todayBuf), "%02d.%02d.%04d", day(localTime), month(localTime), year(localTime));
       String todayStr(todayBuf);
@@ -225,6 +279,7 @@ class TravelMapUsermod : public Usermod {
 
       if (found >= 0) {
         currentIdx = found;
+        litMaxIdx = found;
         renderSinglePixel(currentIdx);
       } else if (oledReady && display != nullptr) {
         display->clearDisplay();
@@ -238,11 +293,12 @@ class TravelMapUsermod : public Usermod {
     }
 
     void triggerAction(int dir, uint8_t actionType) {
-      // actionType: 1 = Short (Subroute), 2 = Long (Infinite), 3 = Double (Today)
+      // actionType: 1 = Short (Subroute), 2 = Long (Buildup mit Etappen-Pause), 3 = Double (Today)
       if (route.empty()) loadCsv();
       if (route.empty()) return;
 
       direction = dir;
+      holdingSubroute = false;
 
       if (actionType == 3) {
         jumpToToday(dir);
@@ -251,14 +307,21 @@ class TravelMapUsermod : public Usermod {
 
       if (actionType == 1) {
         playMode = MODE_SUBROUTE;
-        if (dir > 0 && currentIdx >= (int)route.size() - 1) currentIdx = -1;
-        if (dir < 0 && currentIdx <= 0) currentIdx = (int)route.size();
+        if (dir > 0) {
+          if (currentIdx >= (int)route.size() - 1) {
+            currentIdx = -1;
+            litMaxIdx = -1;
+          }
+        } else {
+          if (currentIdx <= 0) {
+            currentIdx = (int)route.size();
+            litMaxIdx = (int)route.size() - 1;
+          }
+        }
+        lastStepTime = 0;
       } else if (actionType == 2) {
-        playMode = MODE_INFINITE;
-        if (dir > 0 && currentIdx >= (int)route.size() - 1) currentIdx = -1;
-        if (dir < 0 && currentIdx <= 0) currentIdx = (int)route.size();
+        startBuildupEffect(dir);
       }
-      lastStepTime = 0;
     }
 
     void handleButton(BtnState& b, int dir) {
@@ -320,9 +383,51 @@ class TravelMapUsermod : public Usermod {
       if (playMode == MODE_IDLE || route.empty()) return;
 
       unsigned long now = millis();
-      uint16_t wait = stepDelayMs;
-      if (currentIdx >= 0 && currentIdx < (int)route.size() && route[currentIdx].place.length() > 0) {
-        wait = stopDelayMs;
+
+      // --- Effekt: Teilroute sukzessive aufbauen -> verharren -> naechste Teilroute ---
+      if (playMode == MODE_BUILDUP_PAUSE) {
+        if (holdingSubroute) {
+          if (now - lastStepTime < subrouteHoldMs) return;
+          holdingSubroute = false;
+          lastStepTime = now;
+        } else {
+          uint16_t wait = (currentIdx >= 0 && currentIdx < (int)route.size()) ? route[currentIdx].pauseMs : 0;
+          if (lastStepTime != 0 && (now - lastStepTime < wait)) return;
+          lastStepTime = now;
+
+          int nextIdx = currentIdx + direction;
+          if (nextIdx < 0 || nextIdx >= (int)route.size()) {
+            playMode = MODE_IDLE;
+            return;
+          }
+
+          currentIdx = nextIdx;
+          if (direction > 0) {
+            litMaxIdx = currentIdx;
+            renderRouteState(litMaxIdx, currentIdx);
+          } else {
+            litMaxIdx = currentIdx - 1;
+            renderRouteState(litMaxIdx, currentIdx);
+          }
+
+          bool reachedBoundary = (direction > 0 && route[currentIdx].isEnd) ||
+                                 (direction < 0 && route[currentIdx].isStart);
+          bool isLastOverall   = (direction > 0 && currentIdx == (int)route.size() - 1) ||
+                                 (direction < 0 && currentIdx == 0);
+
+          if (isLastOverall) {
+            playMode = MODE_IDLE;
+          } else if (reachedBoundary) {
+            holdingSubroute = true;
+          }
+        }
+        return;
+      }
+
+      // --- Einzelschritt / Teilroute (Shortpress) oder Endlos ---
+      uint16_t wait = defaultStepDelayMs;
+      if (currentIdx >= 0 && currentIdx < (int)route.size()) {
+        wait = route[currentIdx].pauseMs;
       }
 
       if (now - lastStepTime < wait) return;
@@ -334,7 +439,8 @@ class TravelMapUsermod : public Usermod {
         if (nextIdx >= (int)route.size()) nextIdx = 0;
         if (nextIdx < 0) nextIdx = (int)route.size() - 1;
         currentIdx = nextIdx;
-        renderUpTo(currentIdx);
+        litMaxIdx = currentIdx;
+        renderRouteState(litMaxIdx, currentIdx);
         return;
       }
 
@@ -343,15 +449,54 @@ class TravelMapUsermod : public Usermod {
           playMode = MODE_IDLE;
           return;
         }
-        currentIdx = nextIdx;
-        renderUpTo(currentIdx);
 
-        if (direction > 0 && route[currentIdx].isEnd) {
-          playMode = MODE_IDLE;
-        } else if (direction < 0 && route[currentIdx].isStart) {
-          playMode = MODE_IDLE;
+        currentIdx = nextIdx;
+        if (direction > 0) {
+          // Vorwaerts: alle bisherigen Teilrouten + aktueller Schritt bis zum naechsten istEnde leuchten
+          litMaxIdx = currentIdx;
+          renderRouteState(litMaxIdx, currentIdx);
+          if (route[currentIdx].isEnd) {
+            playMode = MODE_IDLE;
+          }
+        } else {
+          // Rueckwaerts: aktuelle Teilroute sukzessive zurueckbauen, vorherige Teilrouten bleiben an
+          litMaxIdx = currentIdx - 1;
+          renderRouteState(litMaxIdx, currentIdx);
+          if (route[currentIdx].isStart) {
+            playMode = MODE_IDLE;
+          }
         }
       }
+    }
+
+    // --- Start per WLED-Preset / JSON-API moeglich ---
+    bool readFromJsonState(JsonObject& root) {
+      JsonObject mod = root[FPSTR("TravelMap")];
+      if (mod.isNull()) return false;
+
+      if (mod[FPSTR("mode")].is<const char*>()) {
+        String m = mod[FPSTR("mode")].as<String>();
+        m.toLowerCase();
+        int dir = mod[FPSTR("dir")] | 1;
+        if (m == "buildup") {
+          startBuildupEffect(dir);
+          return true;
+        } else if (m == "subroute") {
+          triggerAction(dir, 1);
+          return true;
+        } else if (m == "infinite") {
+          if (route.empty()) loadCsv();
+          direction = (dir >= 0) ? 1 : -1;
+          playMode = MODE_INFINITE;
+          holdingSubroute = false;
+          lastStepTime = 0;
+          return true;
+        } else if (m == "today") {
+          jumpToToday(dir);
+          return true;
+        }
+      }
+      return false;
     }
 
     void addToConfig(JsonObject& root) {
@@ -364,8 +509,8 @@ class TravelMapUsermod : public Usermod {
       top[FPSTR("OLEDAktiv")] = oledEnabled;
       top[FPSTR("OLEDSdaGPIO")] = oledSda;
       top[FPSTR("OLEDSclGPIO")] = oledScl;
-      top[FPSTR("SchrittZeitMs")] = stepDelayMs;
-      top[FPSTR("OrtPauseMs")] = stopDelayMs;
+      top[FPSTR("StandardSchrittMs")] = defaultStepDelayMs;
+      top[FPSTR("TeilroutenPauseMs")] = subrouteHoldMs;
       top[FPSTR("CSVPfad")] = csvPath;
     }
 
@@ -373,15 +518,15 @@ class TravelMapUsermod : public Usermod {
       JsonObject top = root[FPSTR("TravelMap")];
       if (top.isNull()) return false;
 
-      enabled     = top[FPSTR("Aktiv")] | enabled;
-      fwdBtnPin   = top[FPSTR("ButtonVorwaertsGPIO")] | fwdBtnPin;
-      revBtnPin   = top[FPSTR("ButtonRueckwaertsGPIO")] | revBtnPin;
-      oledEnabled = top[FPSTR("OLEDAktiv")] | oledEnabled;
-      oledSda     = top[FPSTR("OLEDSdaGPIO")] | oledSda;
-      oledScl     = top[FPSTR("OLEDSclGPIO")] | oledScl;
-      stepDelayMs = top[FPSTR("SchrittZeitMs")] | stepDelayMs;
-      stopDelayMs = top[FPSTR("OrtPauseMs")] | stopDelayMs;
-      csvPath     = top[FPSTR("CSVPfad")] | csvPath;
+      enabled            = top[FPSTR("Aktiv")] | enabled;
+      fwdBtnPin          = top[FPSTR("ButtonVorwaertsGPIO")] | fwdBtnPin;
+      revBtnPin          = top[FPSTR("ButtonRueckwaertsGPIO")] | revBtnPin;
+      oledEnabled        = top[FPSTR("OLEDAktiv")] | oledEnabled;
+      oledSda            = top[FPSTR("OLEDSdaGPIO")] | oledSda;
+      oledScl            = top[FPSTR("OLEDSclGPIO")] | oledScl;
+      defaultStepDelayMs = top[FPSTR("StandardSchrittMs")] | defaultStepDelayMs;
+      subrouteHoldMs     = top[FPSTR("TeilroutenPauseMs")] | subrouteHoldMs;
+      csvPath            = top[FPSTR("CSVPfad")] | csvPath;
 
       if (fwdBtnPin >= 0) { pinMode(fwdBtnPin, INPUT_PULLUP); btnFwd.pin = fwdBtnPin; }
       if (revBtnPin >= 0) { pinMode(revBtnPin, INPUT_PULLUP); btnRev.pin = revBtnPin; }
@@ -394,4 +539,3 @@ class TravelMapUsermod : public Usermod {
       return USERMOD_ID_EXAMPLE;
     }
 };
-
