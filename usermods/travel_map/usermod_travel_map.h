@@ -207,7 +207,7 @@ class TravelMapUsermod : public Usermod {
       uint32_t fxColor = seg.colors[0];
       uint32_t bgColor = seg.colors[1];
 
-      // Fallback falls Bg im Farbwaehler noch auf Schwarz steht
+      // Fallback falls beide Farben im Farbwaehler auf Schwarz stehen
       if ((bgColor & 0x00FFFFFF) == 0 && (fxColor & 0x00FFFFFF) == 0) {
         fxColor = RGBW32(255, 0, 0, 0);
         bgColor = RGBW32(255, 255, 255, 0);
@@ -257,7 +257,6 @@ class TravelMapUsermod : public Usermod {
     uint32_t getScaledStepDelay(uint16_t baseMs) {
       uint8_t spd = strip.getMainSegment().speed;
       if (spd == 0) spd = 1;
-      // spd = 128 -> Faktor 1.0 | spd = 255 -> ~0.25x (schneller) | spd = 1 -> ~4.0x (langsamer)
       float factor = 128.0f / (float)spd;
       if (factor < 0.15f) factor = 0.15f;
       if (factor > 8.0f) factor = 8.0f;
@@ -395,9 +394,9 @@ class TravelMapUsermod : public Usermod {
       }
     }
 
-    // --- WLED Effekt-Callback (wird von der WLED Effekt-Engine zyklisch gerufen) ---
-    static uint16_t mode_travel_map(void) {
-      if (instance == nullptr) return 350;
+    // --- WLED Effekt-Callback: Signatur void (*)(void) passend zu WS2812FX::mode_ptr ---
+    static void mode_travel_map(void) {
+      if (instance == nullptr) return;
       instance->lastEffectCall = millis();
 
       if (!instance->effectActive) {
@@ -405,9 +404,7 @@ class TravelMapUsermod : public Usermod {
         instance->startBuildupEffect(1);
       }
 
-      // WLED Effekt-Loop aktualisiert das Segment kontinuierlich mit aktuellen Fx/Bg-Farben
       instance->renderRouteState(instance->litMaxIdx, instance->currentIdx);
-      return FRAMETIME;
     }
 
   public:
@@ -422,7 +419,6 @@ class TravelMapUsermod : public Usermod {
       initOled();
 
       // Effekt in der WLED-Effektliste registrieren
-      // Syntax: "Effektname@Slider1,Slider2;Farbe1(Fx),Farbe2(Bg)"
       strip.addEffect(255, &TravelMapUsermod::mode_travel_map, PSTR("Travel Map@Geschwindigkeit;Stadt (Fx),Route (Bg)"));
     }
 
@@ -493,7 +489,6 @@ class TravelMapUsermod : public Usermod {
                                  (direction < 0 && currentIdx == 0);
 
           if (isLastOverall) {
-            // Am Ende der kompletten Route 5 Minuten verharren, dann Neustart
             holdingEnd = true;
           } else if (reachedBoundary) {
             holdingSubroute = true;
