@@ -3,6 +3,7 @@
 #include <vector>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
+#define NO_ADAFRUIT_SSD1306_COLOR_COMPATIBILITY
 #include <Adafruit_SSD1306.h>
 
 struct RoutePoint {
@@ -228,14 +229,6 @@ class TravelMapUsermod : public Usermod {
       updateOled(targetIdx);
     }
 
-    // Sucht den Start-Index der Teilroute, die idx enthaelt (oder davor liegt)
-    int findSubrouteStartBefore(int idx) {
-      for (int i = idx; i >= 0; i--) {
-        if (route[i].isStart) return i;
-      }
-      return 0;
-    }
-
     void startBuildupEffect(int dir = 1) {
       if (route.empty()) loadCsv();
       if (route.empty()) return;
@@ -248,7 +241,6 @@ class TravelMapUsermod : public Usermod {
         currentIdx = -1;
         litMaxIdx = -1;
       } else {
-        // Rueckwaerts: gesamte Route leuchtet anfangs, baut sich etappenweise ab
         currentIdx = (int)route.size();
         litMaxIdx = (int)route.size() - 1;
       }
@@ -452,14 +444,12 @@ class TravelMapUsermod : public Usermod {
 
         currentIdx = nextIdx;
         if (direction > 0) {
-          // Vorwaerts: alle bisherigen Teilrouten + aktueller Schritt bis zum naechsten istEnde leuchten
           litMaxIdx = currentIdx;
           renderRouteState(litMaxIdx, currentIdx);
           if (route[currentIdx].isEnd) {
             playMode = MODE_IDLE;
           }
         } else {
-          // Rueckwaerts: aktuelle Teilroute sukzessive zurueckbauen, vorherige Teilrouten bleiben an
           litMaxIdx = currentIdx - 1;
           renderRouteState(litMaxIdx, currentIdx);
           if (route[currentIdx].isStart) {
@@ -470,9 +460,9 @@ class TravelMapUsermod : public Usermod {
     }
 
     // --- Start per WLED-Preset / JSON-API moeglich ---
-    bool readFromJsonState(JsonObject& root) {
+    void readFromJsonState(JsonObject& root) {
       JsonObject mod = root[FPSTR("TravelMap")];
-      if (mod.isNull()) return false;
+      if (mod.isNull()) return;
 
       if (mod[FPSTR("mode")].is<const char*>()) {
         String m = mod[FPSTR("mode")].as<String>();
@@ -480,23 +470,18 @@ class TravelMapUsermod : public Usermod {
         int dir = mod[FPSTR("dir")] | 1;
         if (m == "buildup") {
           startBuildupEffect(dir);
-          return true;
         } else if (m == "subroute") {
           triggerAction(dir, 1);
-          return true;
         } else if (m == "infinite") {
           if (route.empty()) loadCsv();
           direction = (dir >= 0) ? 1 : -1;
           playMode = MODE_INFINITE;
           holdingSubroute = false;
           lastStepTime = 0;
-          return true;
         } else if (m == "today") {
           jumpToToday(dir);
-          return true;
         }
       }
-      return false;
     }
 
     void addToConfig(JsonObject& root) {
