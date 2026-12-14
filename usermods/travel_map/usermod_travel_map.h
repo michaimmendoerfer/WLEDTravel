@@ -81,9 +81,33 @@ class TravelMapUsermod : public Usermod {
       return (s == "1" || s == "true" || s == "ja" || s == "yes");
     }
 
-    String formatCoordForOled(String s) {
+    // Wandelt z. B. "-274.705" / "1.530.260" (Tausenderpunkte ohne Dezimalpunkt) in "-27.4705" / "153.0260" um
+    String normalizeCoord(String s) {
       s.trim();
+      if (s.length() == 0) return "";
       s.replace("\xC2\xB0", String((char)248));
+
+      // Falls mehr als ein Punkt enthalten ist oder genau 3 Nachkommastellen ohne echtes Gradzeichen vorliegen:
+      // Punkte entfernen und als Ganzzahl mit 4 Nachkommastellen formatieren
+      int firstDot = s.indexOf('.');
+      int secondDot = (firstDot >= 0) ? s.indexOf('.', firstDot + 1) : -1;
+      bool looksLikeGermanThousands = (secondDot >= 0) ||
+        (firstDot >= 0 && (s.length() - firstDot - 1) == 3 && s.indexOf((char)248) < 0 && s.indexOf(' ') < 0);
+
+      if (looksLikeGermanThousands) {
+        String clean = "";
+        for (size_t i = 0; i < s.length(); i++) {
+          char c = s[i];
+          if (c == '-' || (c >= '0' && c <= '9')) {
+            clean += c;
+          }
+        }
+        if (clean.length() >= 5) {
+          long rawVal = clean.toInt();
+          float deg = rawVal / 10000.0f;
+          return String(deg, 4);
+        }
+      }
       return s;
     }
 
@@ -105,6 +129,9 @@ class TravelMapUsermod : public Usermod {
         display->setTextSize(1);
         display->setCursor(0, 0);
         display->println("TravelMap bereit");
+        display->setCursor(0, 14);
+        display->print("Punkte: ");
+        display->println(route.size());
         display->display();
       }
     }
@@ -134,20 +161,24 @@ class TravelMapUsermod : public Usermod {
 
       display->setCursor(0, 32);
       display->print("Lon:   ");
-      display->println(p.lon.length() > 0 ? formatCoordForOled(p.lon) : "-");
+      display->println(p.lon.length() > 0 ? p.lon : "-");
 
       display->setCursor(0, 46);
       display->print("Lat:   ");
-      display->println(p.lat.length() > 0 ? formatCoordForOled(p.lat) : "-");
+      display->println(p.lat.length() > 0 ? p.lat : "-");
 
       display->display();
     }
 
     void loadCsv() {
       route.clear();
-      if (!WLED_FS.exists(csvPath)) return;
+      String path = csvPath;
+      path.trim();
+      if (!path.startsWith("/")) path = "/" + path;
 
-      File f = WLED_FS.open(csvPath, "r");
+      if (!WLED_FS.exists(path)) return;
+
+      File f = WLED_FS.open(path, "r");
       if (!f) return;
 
       bool firstLine = true;
@@ -156,6 +187,10 @@ class TravelMapUsermod : public Usermod {
       while (f.available()) {
         String line = f.readStringUntil('\n');
         line.trim();
+        // UTF-8 BOM entfernen falls vorhanden
+        if (line.startsWith("\xEF\xBB\xBF")) {
+          line.remove(0, 3);
+        }
         if (line.length() == 0 || line.startsWith("#")) continue;
 
         if (firstLine) {
@@ -181,13 +216,16 @@ class TravelMapUsermod : public Usermod {
 
         RoutePoint rp;
         rp.id      = (uint16_t)line.substring(0, p[0]).toInt();
-        rp.led     = (uint16_t)line.substring(p[0] + 1, p[1]).toInt();
+        // 1-basierte LedNummer aus CSV (1..N) auf 0-basierten WLED-Index (0..N-1) umrechnen
+        int rawLed = line.substring(p[0] + 1, p[1]).toInt();
+        rp.led     = (rawLed > 0) ? (uint16_t)(rawLed - 1) : 0;
+
         rp.date    = line.substring(p[1] + 1, p[2]); rp.date.trim();
         rp.place   = line.substring(p[2] + 1, p[3]); rp.place.trim();
         rp.isStart = parseBool(line.substring(p[3] + 1, p[4]));
         rp.isEnd   = parseBool(line.substring(p[4] + 1, p[5]));
-        rp.lon     = line.substring(p[5] + 1, p[6]); rp.lon.trim();
-        rp.lat     = line.substring(p[6] + 1, p[7]); rp.lat.trim();
+        rp.lon     = normalizeCoord(line.substring(p[5] + 1, p[6]));
+        rp.lat     = normalizeCoord(line.substring(p[6] + 1, p[7]));
 
         String pauseStr = line.substring(p[7] + 1);
         pauseStr.trim();
@@ -198,16 +236,11 @@ class TravelMapUsermod : public Usermod {
       f.close();
     }
 
-    // Farben aus dem WLED-Farbwaehler (Hauptsegment 0):
-    // colors[0] = Fx (Staedte / Orte)
-    // colors[1] = Bg (normale Streckenpixel)
-    // Unbenutzte Pixel = Schwarz (0)
     uint32_t getPointColor(const RoutePoint& rp) {
       Segment& seg = strip.getMainSegment();
       uint32_t fxColor = seg.colors[0];
       uint32_t bgColor = seg.colors[1];
 
-      // Fallback falls beide Farben im Farbwaehler auf Schwarz stehen
       if ((bgColor & 0x00FFFFFF) == 0 && (fxColor & 0x00FFFFFF) == 0) {
         fxColor = RGBW32(255, 0, 0, 0);
         bgColor = RGBW32(255, 255, 255, 0);
@@ -253,7 +286,6 @@ class TravelMapUsermod : public Usermod {
       updateOled(targetIdx);
     }
 
-    // Berechnet die Schrittdauer abhaengig vom WLED-Speed-Regler (0..255, Mitte 128 = 1.0x)
     uint32_t getScaledStepDelay(uint16_t baseMs) {
       uint8_t spd = strip.getMainSegment().speed;
       if (spd == 0) spd = 1;
@@ -394,7 +426,6 @@ class TravelMapUsermod : public Usermod {
       }
     }
 
-    // --- WLED Effekt-Callback: Signatur void (*)(void) passend zu WS2812FX::mode_ptr ---
     static void mode_travel_map(void) {
       if (instance == nullptr) return;
       instance->lastEffectCall = millis();
@@ -418,14 +449,12 @@ class TravelMapUsermod : public Usermod {
       if (revBtnPin >= 0) { pinMode(revBtnPin, INPUT_PULLUP); btnRev.pin = revBtnPin; }
       initOled();
 
-      // Effekt in der WLED-Effektliste registrieren
       strip.addEffect(255, &TravelMapUsermod::mode_travel_map, PSTR("Travel Map@Geschwindigkeit;Stadt (Fx),Route (Bg)"));
     }
 
     void loop() {
       if (!enabled) return;
 
-      // Pruefen, ob der WLED-Effekt im UI wieder deaktiviert/gewechselt wurde
       if (effectActive && (millis() - lastEffectCall > 500)) {
         effectActive = false;
         holdingEnd = false;
@@ -443,7 +472,6 @@ class TravelMapUsermod : public Usermod {
       if (playMode == MODE_BUILDUP_PAUSE) {
         if (holdingEnd) {
           if (now - lastStepTime < endLoopDelayMs) return;
-          // Nach 5 Minuten komplett neu von vorne starten
           holdingEnd = false;
           holdingSubroute = false;
           if (direction > 0) {
@@ -528,6 +556,8 @@ class TravelMapUsermod : public Usermod {
         if (direction > 0) {
           litMaxIdx = currentIdx;
           renderRouteState(litMaxIdx, currentIdx);
+          // WICHTIG: Ist dieser Schritt sowohl Start als auch Ende einer 1-Pixel-Etappe (istStart=1, istEnde=1),
+          // stoppt er hier wie gewuenscht.
           if (route[currentIdx].isEnd) {
             playMode = MODE_IDLE;
           }
@@ -541,7 +571,6 @@ class TravelMapUsermod : public Usermod {
       }
     }
 
-    // --- Start per WLED-Preset / JSON-API moeglich ---
     void readFromJsonState(JsonObject& root) {
       JsonObject mod = root[FPSTR("TravelMap")];
       if (mod.isNull()) return;
@@ -603,6 +632,24 @@ class TravelMapUsermod : public Usermod {
       initOled();
       loadCsv();
       return true;
+    }
+
+    // Statusanzeige unter WLED -> Info (zeigt sofort, ob CSV geladen wurde und wie viele Zeilen erkannt wurden)
+    void addToJsonInfo(JsonObject& root) {
+      JsonObject user = root[FPSTR("u")];
+      if (user.isNull()) user = root.createNestedObject(FPSTR("u"));
+
+      JsonArray countArr = user.createNestedArray(FPSTR("TravelMap Punkte"));
+      countArr.add(route.size());
+
+      if (currentIdx >= 0 && currentIdx < (int)route.size()) {
+        JsonArray posArr = user.createNestedArray(FPSTR("TravelMap Aktiv"));
+        String info = route[currentIdx].date;
+        if (route[currentIdx].place.length() > 0) {
+          info += " - " + route[currentIdx].place;
+        }
+        posArr.add(info);
+      }
     }
 
     uint16_t getId() {
