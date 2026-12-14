@@ -46,11 +46,20 @@ class TravelMapUsermod : public Usermod {
 
     int currentIdx = -1;
     int litMaxIdx = -1;
+    bool singlePixelMode = false;
     PlayMode playMode = MODE_IDLE;
     int direction = 1; // 1 = vorwaerts, -1 = rueckwaerts
     unsigned long lastStepTime = 0;
     bool holdingSubroute = false;
     bool holdingEnd = false;
+
+    // --- Testlauf beim ersten Trigger (Taster oder Effekt-Aufruf) ---
+    bool testRunPending = false;
+    bool testRunActive = false;
+    uint8_t testPhase = 0; // 0 = Rot, 1 = Gruen, 2 = Blau, 3 = Weiss
+    unsigned long testLastSwitch = 0;
+    int pendingDir = 1;
+    uint8_t pendingAction = 0; // 0 = Effekt-Buildup, 1 = Shortpress, 2 = Longpress, 3 = Doubleclick
 
     // --- WLED Effekt-Steuerung (Effect-Tab) ---
     static TravelMapUsermod* instance;
@@ -137,6 +146,17 @@ class TravelMapUsermod : public Usermod {
       if (!oledReady || display == nullptr) return;
       display->clearDisplay();
       display->setTextColor(SSD1306_WHITE);
+
+      if (testRunActive) {
+        display->setTextSize(1);
+        display->setCursor(0, 0);
+        display->println("LED Testlauf...");
+        display->setCursor(0, 16);
+        const char* names[4] = {"1/4: Rot", "2/4: Gruen", "3/4: Blau", "4/4: Weiss"};
+        display->println(names[testPhase % 4]);
+        display->display();
+        return;
+      }
 
       if (idx < 0 || idx >= (int)route.size()) {
         display->setTextSize(1);
@@ -235,7 +255,6 @@ class TravelMapUsermod : public Usermod {
       uint32_t fxColor = seg.colors[0];
       uint32_t bgColor = seg.colors[1];
 
-      // Falls Fx oder Bg im Farbwaehler noch auf Schwarz (0) stehen, sinnvolle Standardfarben nutzen
       if ((fxColor & 0x00FFFFFF) == 0) {
         fxColor = RGBW32(255, 0, 0, 0);     // Staedte: Rot
       }
@@ -249,41 +268,70 @@ class TravelMapUsermod : public Usermod {
       return bgColor;
     }
 
-    void clearAllLeds() {
-      for (uint16_t i = 0; i < strip.getLengthTotal(); i++) {
-        strip.setPixelColor(i, 0);
+    // Schreibt die Pixel sowohl ueber strip.setPixelColor als auch ueber seg.setPixelColor,
+    // damit WLEDs Peek-Vorschau und alle Busse die Pixel garantiert uebernehmen.
+    void writePixelAllLayers(uint16_t idx, uint32_t color) {
+      uint16_t total = strip.getLengthTotal();
+      if (idx >= total) return;
+      strip.setPixelColor(idx, color);
+      Segment& seg = strip.getMainSegment();
+      if (idx >= seg.start && idx < seg.stop) {
+        seg.setPixelColor(idx - seg.start, color);
       }
     }
 
-    // Schreibt die Pixel immer direkt in den LED-Buffer.
-    // Wenn WLED im Effekt-Modus laeuft, ruft WLED selbst strip.show() direkt nach mode_travel_map() auf.
-    // Im Button-Modus (wenn ein anderer Effekt wie Solid aktiv ist) rufen wir strip.show() auf.
+    void clearAllLeds() {
+      uint16_t total = strip.getLengthTotal();
+      for (uint16_t i = 0; i < total; i++) {
+        strip.setPixelColor(i, 0);
+      }
+      Segment& seg = strip.getMainSegment();
+      uint16_t segLen = seg.length();
+      for (uint16_t i = 0; i < segLen; i++) {
+        seg.setPixelColor(i, 0);
+      }
+    }
+
+    void renderTestPattern() {
+      uint32_t colors[4] = {
+        RGBW32(255, 0, 0, 0),
+        RGBW32(0, 255, 0, 0),
+        RGBW32(0, 0, 255, 0),
+        RGBW32(255, 255, 255, 0)
+      };
+      uint32_t c = colors[testPhase % 4];
+      uint16_t total = strip.getLengthTotal();
+      for (uint16_t i = 0; i < total; i++) {
+        writePixelAllLayers(i, c);
+      }
+    }
+
     void applyLedsToStrip(int maxIdx, bool singleOnly) {
+      if (testRunActive) {
+        renderTestPattern();
+        return;
+      }
+
       clearAllLeds();
       if (maxIdx >= 0 && maxIdx < (int)route.size()) {
         if (singleOnly) {
-          if (route[maxIdx].led < strip.getLengthTotal()) {
-            strip.setPixelColor(route[maxIdx].led, getPointColor(route[maxIdx]));
-          }
+          writePixelAllLayers(route[maxIdx].led, getPointColor(route[maxIdx]));
         } else {
           for (int i = 0; i <= maxIdx; i++) {
-            if (route[i].led < strip.getLengthTotal()) {
-              strip.setPixelColor(route[i].led, getPointColor(route[i]));
-            }
+            writePixelAllLayers(route[i].led, getPointColor(route[i]));
           }
         }
-      }
-      if (!effectActive) {
-        strip.show();
       }
     }
 
     void renderRouteState(int maxIdx, int oledIdx) {
+      singlePixelMode = false;
       applyLedsToStrip(maxIdx, false);
       updateOled(oledIdx);
     }
 
     void renderSinglePixel(int targetIdx) {
+      singlePixelMode = true;
       applyLedsToStrip(targetIdx, true);
       updateOled(targetIdx);
     }
@@ -297,11 +345,35 @@ class TravelMapUsermod : public Usermod {
       return (uint32_t)(baseMs * factor);
     }
 
+    void beginTestRun(int dir, uint8_t action) {
+      if (bri == 0) {
+        bri = 180;
+        stateUpdated(CALL_MODE_DIRECT_CHANGE);
+      }
+      pendingDir = dir;
+      pendingAction = action;
+      testRunActive = true;
+      testPhase = 0;
+      testLastSwitch = millis();
+      renderTestPattern();
+      updateOled(-1);
+    }
+
+    void finishTestRunAndExecutePending() {
+      testRunActive = false;
+      if (pendingAction == 0 || pendingAction == 2) {
+        startBuildupEffect(pendingDir);
+      } else if (pendingAction == 1) {
+        executeSubrouteAction(pendingDir);
+      } else if (pendingAction == 3) {
+        jumpToToday(pendingDir);
+      }
+    }
+
     void startBuildupEffect(int dir = 1) {
       if (route.empty()) loadCsv();
       if (route.empty()) return;
 
-      // WLED einschalten falls es noch auf "Off" (bri == 0) steht
       if (bri == 0) {
         bri = 180;
         stateUpdated(CALL_MODE_DIRECT_CHANGE);
@@ -313,7 +385,6 @@ class TravelMapUsermod : public Usermod {
       holdingEnd = false;
 
       if (direction > 0) {
-        // Direkt mit dem allerersten Pixel starten statt komplett dunkel zu warten
         currentIdx = 0;
         litMaxIdx = 0;
         if (route[0].isEnd && route.size() > 1) {
@@ -325,6 +396,22 @@ class TravelMapUsermod : public Usermod {
       }
       lastStepTime = millis();
       renderRouteState(litMaxIdx, currentIdx);
+    }
+
+    void executeSubrouteAction(int dir) {
+      playMode = MODE_SUBROUTE;
+      if (dir > 0) {
+        if (currentIdx >= (int)route.size() - 1) {
+          currentIdx = -1;
+          litMaxIdx = -1;
+        }
+      } else {
+        if (currentIdx <= 0) {
+          currentIdx = (int)route.size();
+          litMaxIdx = (int)route.size() - 1;
+        }
+      }
+      lastStepTime = 0;
     }
 
     void jumpToToday(int dir) {
@@ -373,14 +460,16 @@ class TravelMapUsermod : public Usermod {
       if (route.empty()) loadCsv();
       if (route.empty()) return;
 
-      if (bri == 0) {
-        bri = 180;
-        stateUpdated(CALL_MODE_DIRECT_CHANGE);
-      }
-
       direction = dir;
       holdingSubroute = false;
       holdingEnd = false;
+
+      // Beim ersten Taster-Event nach Boot/Reset zuerst den LED-Testlauf starten
+      if (testRunPending) {
+        testRunPending = false;
+        beginTestRun(dir, actionType);
+        return;
+      }
 
       if (actionType == 3) {
         jumpToToday(dir);
@@ -388,19 +477,7 @@ class TravelMapUsermod : public Usermod {
       }
 
       if (actionType == 1) {
-        playMode = MODE_SUBROUTE;
-        if (dir > 0) {
-          if (currentIdx >= (int)route.size() - 1) {
-            currentIdx = -1;
-            litMaxIdx = -1;
-          }
-        } else {
-          if (currentIdx <= 0) {
-            currentIdx = (int)route.size();
-            litMaxIdx = (int)route.size() - 1;
-          }
-        }
-        lastStepTime = 0;
+        executeSubrouteAction(dir);
       } else if (actionType == 2) {
         startBuildupEffect(dir);
       }
@@ -448,16 +525,24 @@ class TravelMapUsermod : public Usermod {
       }
     }
 
+    // --- WLED Effekt-Callback: WLED ruft direkt danach selbst strip.show() & Peek-Update auf ---
     static void mode_travel_map(void) {
       if (instance == nullptr) return;
       instance->lastEffectCall = millis();
 
       if (!instance->effectActive) {
         instance->effectActive = true;
-        instance->startBuildupEffect(1);
+        // Beim Auswaehlen des Effekts immer zuerst den kurzen Testlauf starten
+        instance->testRunPending = false;
+        instance->beginTestRun(1, 0);
+        return;
       }
 
-      instance->applyLedsToStrip(instance->litMaxIdx, false);
+      if (instance->testRunActive) {
+        instance->renderTestPattern();
+      } else {
+        instance->applyLedsToStrip(instance->litMaxIdx, instance->singlePixelMode);
+      }
     }
 
   public:
@@ -470,8 +555,26 @@ class TravelMapUsermod : public Usermod {
       if (fwdBtnPin >= 0) { pinMode(fwdBtnPin, INPUT_PULLUP); btnFwd.pin = fwdBtnPin; }
       if (revBtnPin >= 0) { pinMode(revBtnPin, INPUT_PULLUP); btnRev.pin = revBtnPin; }
       initOled();
+      testRunPending = true;
 
       strip.addEffect(255, &TravelMapUsermod::mode_travel_map, PSTR("Travel Map@Geschwindigkeit;Stadt (Fx),Route (Bg)"));
+    }
+
+    // WICHTIG: handleOverlayDraw() wird von WLED NACH der normalen Effekt-Engine
+    // und UNMITTELBAR VOR strip.show() und der Peek-Anzeige aufgerufen!
+    // Dadurch ueberschreibt kein anderer Effekt (wie Solid) unsere Pixel mehr.
+    void handleOverlayDraw() {
+      if (!enabled) return;
+      if (effectActive) return; // Im Effekt-Modus zeichnet bereits mode_travel_map()
+
+      if (testRunActive) {
+        renderTestPattern();
+        return;
+      }
+
+      if (playMode != MODE_IDLE || litMaxIdx >= 0) {
+        applyLedsToStrip(litMaxIdx, singlePixelMode);
+      }
     }
 
     void loop() {
@@ -486,16 +589,24 @@ class TravelMapUsermod : public Usermod {
       handleButton(btnFwd, 1);
       handleButton(btnRev, -1);
 
-      // Wichtig: Wenn WLED einen Standard-Effekt (z.B. Solid mit Schwarz) aktiv hat,
-      // ueberschreibt WLED den Strip zyklisch. Deshalb zeichnen wir unseren Zustand im Idle nach.
-      if (!effectActive && playMode == MODE_IDLE && litMaxIdx >= 0 && !route.empty()) {
-        applyLedsToStrip(litMaxIdx, false);
+      unsigned long now = millis();
+
+      // --- Testlauf abarbeiten (4 Farben je 450 ms = ~1,8 Sekunden Gesamtdauer) ---
+      if (testRunActive) {
+        if (now - testLastSwitch >= 450) {
+          testLastSwitch = now;
+          testPhase++;
+          if (testPhase >= 4) {
+            finishTestRunAndExecutePending();
+          } else {
+            renderTestPattern();
+            updateOled(-1);
+          }
+        }
         return;
       }
 
       if (playMode == MODE_IDLE || route.empty()) return;
-
-      unsigned long now = millis();
 
       // --- Effekt: Teilroute sukzessive aufbauen -> kurz pausieren -> naechste -> am Ende 5 Min warten -> Neustart ---
       if (playMode == MODE_BUILDUP_PAUSE) {
@@ -598,7 +709,9 @@ class TravelMapUsermod : public Usermod {
         String m = mod[FPSTR("mode")].as<String>();
         m.toLowerCase();
         int dir = mod[FPSTR("dir")] | 1;
-        if (m == "buildup") {
+        if (m == "test") {
+          beginTestRun(dir, 0);
+        } else if (m == "buildup") {
           startBuildupEffect(dir);
         } else if (m == "subroute") {
           triggerAction(dir, 1);
@@ -661,7 +774,8 @@ class TravelMapUsermod : public Usermod {
       countArr.add(route.size());
 
       JsonArray modeArr = user.createNestedArray(FPSTR("TravelMap Status"));
-      if (playMode == MODE_IDLE) modeArr.add("Bereit (Idle)");
+      if (testRunActive) modeArr.add("Testlauf aktiv");
+      else if (playMode == MODE_IDLE) modeArr.add("Bereit (Idle)");
       else if (playMode == MODE_SUBROUTE) modeArr.add("Teilroute aktiv");
       else if (playMode == MODE_BUILDUP_PAUSE) modeArr.add(holdingEnd ? "Ende-Pause (5m)" : (holdingSubroute ? "Etappen-Pause" : "Aufbau laeuft"));
       else modeArr.add("Endlos");
