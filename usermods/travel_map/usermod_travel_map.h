@@ -1,10 +1,9 @@
 #pragma once
 #include "wled.h"
 #include <vector>
-#include <Wire.h>
+#include <SPI.h>
 #include <Adafruit_GFX.h>
-#define NO_ADAFRUIT_SSD1306_COLOR_COMPATIBILITY
-#include <Adafruit_SSD1306.h>
+#include <Adafruit_ST7789.h>
 
 struct CsvWaypoint {
   uint16_t id;
@@ -40,21 +39,31 @@ enum PlayMode {
 
 class TravelMapUsermod : public Usermod {
   private:
-    // --- Konfigurierbare Parameter (WLED UI -> Config -> Usermods) ---
+    // --- Standard-Belegung exakt fuer LilyGO TTGO T-Display (ESP32, 1.14" ST7789 240x135) ---
     bool enabled = true;
-    int8_t fwdBtnPin = 18;
-    int8_t revBtnPin = 19;
-    bool oledEnabled = true;
-    int8_t oledSda = 21;
-    int8_t oledScl = 22;
+    int8_t fwdBtnPin = 35;
+    int8_t revBtnPin = 0;
+
+    // --- Eingebautes TFT ST7789 (240x135, SPI) auf dem TTGO T-Display ---
+    bool tftEnabled = true;
+    int8_t tftMosi = 19;
+    int8_t tftSclk = 18;
+    int8_t tftCs   = 5;
+    int8_t tftDc   = 16;
+    int8_t tftRst  = 23;
+    int8_t tftBl   = 4;
+    uint8_t tftRotation = 1; // 1 oder 3 = Querformat 240x135
+
     uint16_t defaultStepDelayMs = 120;
     uint16_t subrouteHoldMs = 4000;
     uint32_t endLoopDelayMs = 300000; // 5 Minuten am Ende der Route bis Neustart
+    uint8_t tailLength = 4;           // Schweif-Laenge inklusive Spitze (z.B. 4 Pixel)
     String csvPath = "/route.csv";
 
     // --- Laufzeitvariablen ---
-    Adafruit_SSD1306* display = nullptr;
-    bool oledReady = false;
+    SPIClass* tftSpi = nullptr;
+    Adafruit_ST7789* display = nullptr;
+    bool tftReady = false;
     std::vector<CsvWaypoint> waypoints;
     std::vector<RenderStep> route;
 
@@ -98,6 +107,18 @@ class TravelMapUsermod : public Usermod {
     const unsigned long LONG_PRESS_MS = 650;
     const unsigned long DOUBLE_CLICK_MS = 350;
 
+    void configureButtonPin(int8_t pin, BtnState& state) {
+      state.pin = pin;
+      if (pin < 0) return;
+      if (pin >= 34 && pin <= 39) {
+        pinMode(pin, INPUT);
+      } else {
+        pinMode(pin, INPUT_PULLUP);
+      }
+      state.lastRaw = digitalRead(pin);
+      state.debounced = state.lastRaw;
+    }
+
     bool parseBool(String s) {
       s.trim();
       s.toLowerCase();
@@ -131,7 +152,6 @@ class TravelMapUsermod : public Usermod {
       return s;
     }
 
-    // Wandelt "TT.MM.JJJJ" in eine vergleichbare Zahl JJJJMMTT um (z.B. 20251106)
     long dateToComparable(const String& d) {
       int p1 = d.indexOf('.');
       int p2 = (p1 >= 0) ? d.indexOf('.', p1 + 1) : -1;
@@ -143,79 +163,112 @@ class TravelMapUsermod : public Usermod {
       return yearVal * 10000L + monthVal * 100L + dayVal;
     }
 
-    void initOled() {
+    void initTft() {
       if (display != nullptr) {
         delete display;
         display = nullptr;
-        oledReady = false;
+        tftReady = false;
       }
-      if (!oledEnabled || oledSda < 0 || oledScl < 0) return;
+      if (tftSpi != nullptr) {
+        tftSpi->end();
+        delete tftSpi;
+        tftSpi = nullptr;
+      }
+      if (!tftEnabled || tftSclk < 0 || tftMosi < 0 || tftDc < 0) return;
 
-      Wire.begin(oledSda, oledScl);
-      display = new Adafruit_SSD1306(128, 64, &Wire, -1);
-      if (display->begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-        oledReady = true;
-        display->cp437(true);
-        display->clearDisplay();
-        display->setTextColor(SSD1306_WHITE);
-        display->setTextSize(1);
-        display->setCursor(0, 0);
-        display->println("TravelMap bereit");
-        display->setCursor(0, 14);
-        display->print("Etappen: ");
-        display->print(waypoints.size());
-        display->print(" LEDs: ");
-        display->println(route.size());
-        display->display();
+      if (tftBl >= 0) {
+        pinMode(tftBl, OUTPUT);
+        digitalWrite(tftBl, HIGH);
       }
+
+      tftSpi = new SPIClass(VSPI);
+      tftSpi->begin(tftSclk, -1, tftMosi, tftCs);
+
+      display = new Adafruit_ST7789(tftSpi, tftCs, tftDc, tftRst);
+      display->init(135, 240);
+      display->setRotation(tftRotation % 4);
+      display->cp437(true);
+      tftReady = true;
+
+      display->fillScreen(ST77XX_BLACK);
+      display->setTextColor(ST77XX_CYAN);
+      display->setTextSize(2);
+      display->setCursor(8, 12);
+      display->println("TravelMap bereit");
+
+      display->setTextColor(ST77XX_WHITE);
+      display->setTextSize(2);
+      display->setCursor(8, 46);
+      display->print("Etappen: ");
+      display->println(waypoints.size());
+
+      display->setCursor(8, 74);
+      display->print("LEDs:    ");
+      display->println(route.size());
     }
 
-    void updateOled(int idx) {
-      if (!oledReady || display == nullptr) return;
-      display->clearDisplay();
-      display->setTextColor(SSD1306_WHITE);
+    void updateTft(int idx) {
+      if (!tftReady || display == nullptr) return;
+      display->fillScreen(ST77XX_BLACK);
 
       if (testRunActive) {
-        display->setTextSize(1);
-        display->setCursor(0, 0);
-        display->println("LED Testlauf...");
-        display->setCursor(0, 16);
+        uint16_t bannerColors[4] = {ST77XX_RED, ST77XX_GREEN, ST77XX_BLUE, ST77XX_WHITE};
         const char* names[4] = {"1/4: Rot", "2/4: Gruen", "3/4: Blau", "4/4: Weiss"};
+        display->fillRect(0, 0, display->width(), 32, bannerColors[testPhase % 4]);
+        display->setTextColor(testPhase == 3 ? ST77XX_BLACK : ST77XX_WHITE);
+        display->setTextSize(2);
+        display->setCursor(8, 8);
+        display->println("LED Testlauf");
+
+        display->setTextColor(ST77XX_WHITE);
+        display->setCursor(8, 56);
         display->println(names[testPhase % 4]);
-        display->display();
         return;
       }
 
       if (idx < 0 || idx >= (int)route.size()) {
-        display->setTextSize(1);
-        display->setCursor(0, 0);
-        display->println("Keine aktive Position");
-        display->display();
+        display->setTextColor(ST77XX_YELLOW);
+        display->setTextSize(2);
+        display->setCursor(8, 52);
+        display->println("Keine Position");
         return;
       }
 
       const RenderStep& p = route[idx];
-      display->setTextSize(1);
-      display->setCursor(0, 0);
-      display->print("Datum: ");
-      display->println(p.date);
 
-      display->setCursor(0, 14);
-      display->print("Ort:   ");
-      display->println(p.place.length() > 0 ? p.place : "-");
+      display->fillRect(0, 0, display->width(), 28, 0x18E3);
+      display->setTextColor(ST77XX_CYAN);
+      display->setTextSize(2);
+      display->setCursor(8, 6);
+      display->print(p.date);
 
-      display->setCursor(0, 32);
-      display->print("Lon:   ");
-      display->println(p.lon.length() > 0 ? p.lon : "-");
+      String ledInfo = String(p.led + 1);
+      display->setTextColor(ST77XX_LIGHTGREY);
+      display->setCursor(display->width() - (ledInfo.length() * 12) - 8, 6);
+      display->print(ledInfo);
 
-      display->setCursor(0, 46);
-      display->print("Lat:   ");
+      display->setTextColor(p.isCity ? ST77XX_ORANGE : ST77XX_WHITE);
+      display->setTextSize(2);
+      display->setCursor(8, 40);
+      String placeText = p.place.length() > 0 ? p.place : "Unterwegs...";
+      if (placeText.length() > 19) {
+        placeText = placeText.substring(0, 18) + ".";
+      }
+      display->println(placeText);
+
+      display->drawFastHLine(8, 70, display->width() - 16, 0x4208);
+
+      display->setTextColor(ST77XX_GREEN);
+      display->setTextSize(2);
+      display->setCursor(8, 80);
+      display->print("Lat: ");
       display->println(p.lat.length() > 0 ? p.lat : "-");
 
-      display->display();
+      display->setCursor(8, 106);
+      display->print("Lon: ");
+      display->println(p.lon.length() > 0 ? p.lon : "-");
     }
 
-    // Erzeugt aus den CSV-Eckpunkten (Start & Ende) automatisch alle Zwischen-LEDs
     void expandWaypointsToRoute() {
       route.clear();
       if (waypoints.empty()) return;
@@ -225,52 +278,44 @@ class TravelMapUsermod : public Usermod {
       for (size_t w = 0; w < waypoints.size(); w++) {
         const CsvWaypoint& curr = waypoints[w];
 
-        // 1. Den CSV-Punkt selbst hinzufuegen
         RenderStep rs;
         rs.led          = curr.led;
         rs.date         = curr.date;
         rs.place        = curr.place;
         rs.isCity       = (curr.place.length() > 0);
-        rs.isStageStart = curr.isStart;
-        rs.isStageEnd   = curr.isEnd;
+        rs.isStageStart = (w == 0) ? true : curr.isStart;
+        rs.isStageEnd   = (w > 0 && curr.isEnd);
         rs.lon          = curr.lon;
         rs.lat          = curr.lat;
         rs.pauseMs      = curr.pauseMs;
         rs.stageIndex   = stageCounter;
         route.push_back(rs);
 
-        // 2. Falls es einen naechsten CSV-Punkt gibt: fehlende LEDs dazwischen auffuellen
         if (w + 1 < waypoints.size()) {
           const CsvWaypoint& next = waypoints[w + 1];
           int diff = (int)next.led - (int)curr.led;
           int stepSign = (diff > 0) ? 1 : ((diff < 0) ? -1 : 0);
           int gapCount = abs(diff) - 1;
 
-          // Pruefen, ob zwischen curr und next eine geschlossene Etappe liegt oder ein Uebergang zur naechsten Teilroute
-          // Wenn curr.isStart && !curr.isEnd, gehoert der Zwischenraum direkt zu dieser Teilroute -> next bildet das Etappen-Ende.
-          // Wenn curr.isEnd && next.isStart, ist curr bereits Etappen-Ende und die Zwischen-LEDs fuehren bis kurz vor next.
-          bool fillBelongsToNewStage = (curr.isEnd && next.isStart);
-
           if (gapCount > 0) {
             uint16_t interpPause = (curr.pauseMs > 0) ? curr.pauseMs : defaultStepDelayMs;
             for (int k = 1; k <= gapCount; k++) {
               RenderStep mid;
               mid.led          = (uint16_t)((int)curr.led + k * stepSign);
-              // Erste Haelfte traegt das Datum des Startpunkts, zweite Haelfte das Datum des Zielpunkts
               mid.date         = (k <= (gapCount / 2)) ? curr.date : next.date;
               mid.place        = "";
               mid.isCity       = false;
-              mid.isStageStart = (fillBelongsToNewStage && k == 1);
+              mid.isStageStart = false;
               mid.isStageEnd   = false;
               mid.lon          = "";
               mid.lat          = "";
               mid.pauseMs      = interpPause;
-              mid.stageIndex   = fillBelongsToNewStage ? (stageCounter + 1) : stageCounter;
+              mid.stageIndex   = stageCounter;
               route.push_back(mid);
             }
           }
 
-          if (curr.isEnd) {
+          if (w > 0 && curr.isEnd) {
             stageCounter++;
           }
         }
@@ -311,7 +356,7 @@ class TravelMapUsermod : public Usermod {
           if (lower.startsWith("id") || lower.indexOf("lednummer") >= 0) continue;
         }
 
-        // 0:ID | 1:LedNummer | 2:Datum | 3:Ortsname | 4:istStart | 5:istEnde | 6:Laengengrad | 7:Breitengrad | 8:Pause
+        // 0:ID | 1:LedNummer | 2:Datum | 3:Ortsname | 4:istStart | 5:istEnde | 6:Breitengrad | 7:Laengengrad | 8:Pause
         int p[8];
         int lastPos = -1;
         bool valid = true;
@@ -331,8 +376,8 @@ class TravelMapUsermod : public Usermod {
         wp.place   = line.substring(p[2] + 1, p[3]); wp.place.trim();
         wp.isStart = parseBool(line.substring(p[3] + 1, p[4]));
         wp.isEnd   = parseBool(line.substring(p[4] + 1, p[5]));
-        wp.lon     = normalizeCoord(line.substring(p[5] + 1, p[6]));
-        wp.lat     = normalizeCoord(line.substring(p[6] + 1, p[7]));
+        wp.lat     = normalizeCoord(line.substring(p[5] + 1, p[6]));
+        wp.lon     = normalizeCoord(line.substring(p[6] + 1, p[7]));
 
         String pauseStr = line.substring(p[7] + 1);
         pauseStr.trim();
@@ -345,22 +390,44 @@ class TravelMapUsermod : public Usermod {
       expandWaypointsToRoute();
     }
 
-    uint32_t getPointColor(const RenderStep& rs) {
+    uint32_t getCityColor() {
       Segment& seg = strip.getMainSegment();
       uint32_t fxColor = seg.colors[0];
+      if (fxColor == 0) {
+        return RGBW32(255, 0, 0, 0); // Standard: Rot
+      }
+      return fxColor;
+    }
+
+    uint32_t getRouteColor() {
+      Segment& seg = strip.getMainSegment();
       uint32_t bgColor = seg.colors[1];
-
-      if ((fxColor & 0x00FFFFFF) == 0) {
-        fxColor = RGBW32(255, 0, 0, 0);     // Staedte: Rot
-      }
-      if ((bgColor & 0x00FFFFFF) == 0) {
-        bgColor = RGBW32(255, 255, 255, 0); // Zwischen-LEDs / Route: Weiss
-      }
-
-      if (rs.isCity) {
-        return fxColor;
+      if (bgColor == 0) {
+        return RGBW32(255, 255, 255, 0); // Standard: Weiss
       }
       return bgColor;
+    }
+
+    uint32_t getCursorColor() {
+      Segment& seg = strip.getMainSegment();
+      uint32_t csColor = seg.colors[2];
+      if (csColor == 0) {
+        return RGBW32(0, 255, 255, 0); // Standard: Cyan
+      }
+      return csColor;
+    }
+
+    // Mischt zwei Farben linear (ratio 0..255: 255 = volle Farbe A, 0 = volle Farbe B)
+    uint32_t blendColors(uint32_t colA, uint32_t colB, uint8_t ratio) {
+      uint8_t rA = (colA >> 16) & 0xFF, gA = (colA >> 8) & 0xFF, bA = colA & 0xFF, wA = (colA >> 24) & 0xFF;
+      uint8_t rB = (colB >> 16) & 0xFF, gB = (colB >> 8) & 0xFF, bB = colB & 0xFF, wB = (colB >> 24) & 0xFF;
+
+      uint16_t inv = 255 - ratio;
+      uint8_t r = (uint8_t)((rA * ratio + rB * inv) / 255);
+      uint8_t g = (uint8_t)((gA * ratio + gB * inv) / 255);
+      uint8_t b = (uint8_t)((bA * ratio + bB * inv) / 255);
+      uint8_t w = (uint8_t)((wA * ratio + wB * inv) / 255);
+      return RGBW32(r, g, b, w);
     }
 
     void writePixelAllLayers(uint16_t idx, uint32_t color) {
@@ -399,7 +466,11 @@ class TravelMapUsermod : public Usermod {
       }
     }
 
-    void applyLedsRange(int minIdx, int maxIdx) {
+    // Drei-Pass-Zeichnung:
+    // 1. Alle Zwischen-LEDs der beleuchteten Strecke in Routenfarbe (Bg)
+    // 2. Alle Staedte der beleuchteten Strecke darueber in Stadtfarbe (Fx)
+    // 3. Waehrend der Bewegung ein abklingender Schweif in Cursor-Farbe (Cs) hinter der aktuellen Spitze
+    void applyLedsRange(int minIdx, int maxIdx, int headIdx) {
       if (testRunActive) {
         renderTestPattern();
         return;
@@ -407,17 +478,57 @@ class TravelMapUsermod : public Usermod {
 
       clearAllLeds();
       if (minIdx >= 0 && maxIdx >= minIdx && maxIdx < (int)route.size()) {
+        uint32_t routeCol = getRouteColor();
+        uint32_t cityCol  = getCityColor();
+
+        // Pass 1: Strecken-Pixel (Nicht-Staedte)
         for (int i = minIdx; i <= maxIdx; i++) {
-          writePixelAllLayers(route[i].led, getPointColor(route[i]));
+          if (!route[i].isCity) {
+            writePixelAllLayers(route[i].led, routeCol);
+          }
+        }
+
+        // Pass 2: Staedte immer sichtbar ueber die Strecke zeichnen
+        for (int i = minIdx; i <= maxIdx; i++) {
+          if (route[i].isCity) {
+            writePixelAllLayers(route[i].led, cityCol);
+          }
+        }
+      }
+
+      // Pass 3: Abklingender Schweif waehrend aktiver Bewegung
+      bool isMoving = (playMode == MODE_SUBROUTE || playMode == MODE_INFINITE ||
+                       (playMode == MODE_BUILDUP_PAUSE && !holdingSubroute && !holdingEnd));
+      if (isMoving && tailLength > 0 && headIdx >= 0 && headIdx < (int)route.size()) {
+        uint32_t cursorCol = getCursorColor();
+
+        // Schweif vom hintersten Schweif-Pixel bis zur Spitze zeichnen, damit die Spitze (t = 0) dominiert
+        for (int t = (int)tailLength - 1; t >= 0; t--) {
+          int trailIdx = headIdx - (t * direction);
+          if (trailIdx < 0 || trailIdx >= (int)route.size()) continue;
+          // Keine Pixel beleuchten, die beim Vorwaertsaufbau noch vor dem aktuellen Fortschritt liegen
+          if (direction > 0 && trailIdx > maxIdx) continue;
+
+          // Helligkeits-/Mischungsanteil: Spitze = 255 (100%), danach linear abfallend
+          uint8_t ratio = (uint8_t)((255 * ((int)tailLength - t)) / (int)tailLength);
+
+          // Basisfarbe dieses Pixels bestimmen (falls er bereits zur beleuchteten Strecke gehoert)
+          uint32_t baseCol = 0;
+          if (minIdx >= 0 && trailIdx >= minIdx && trailIdx <= maxIdx) {
+            baseCol = route[trailIdx].isCity ? getCityColor() : getRouteColor();
+          }
+
+          uint32_t blended = blendColors(cursorCol, baseCol, ratio);
+          writePixelAllLayers(route[trailIdx].led, blended);
         }
       }
     }
 
-    void renderRangeState(int minIdx, int maxIdx, int oledIdx) {
+    void renderRangeState(int minIdx, int maxIdx, int tftIdx) {
       litMinIdx = minIdx;
       litMaxIdx = maxIdx;
-      applyLedsRange(litMinIdx, litMaxIdx);
-      updateOled(oledIdx);
+      applyLedsRange(litMinIdx, litMaxIdx, tftIdx);
+      updateTft(tftIdx);
     }
 
     uint32_t getScaledStepDelay(uint16_t baseMs) {
@@ -440,7 +551,7 @@ class TravelMapUsermod : public Usermod {
       testPhase = 0;
       testLastSwitch = millis();
       renderTestPattern();
-      updateOled(-1);
+      updateTft(-1);
     }
 
     void finishTestRunAndExecutePending() {
@@ -470,10 +581,10 @@ class TravelMapUsermod : public Usermod {
 
       if (direction > 0) {
         currentIdx = 0;
-        renderRangeState(0, 0, 0);
         if (route[0].isStageEnd && route.size() > 1) {
           holdingSubroute = true;
         }
+        renderRangeState(0, 0, 0);
       } else {
         int last = (int)route.size() - 1;
         currentIdx = last;
@@ -500,8 +611,6 @@ class TravelMapUsermod : public Usermod {
       lastStepTime = 0;
     }
 
-    // Doppelklick: Heutiges Datum in den CSV-Eckpunkten suchen.
-    // Findet die beiden angrenzenden Punkte (<= heute und >= heute) und beleuchtet beide Punkte inkl. aller LEDs dazwischen.
     void jumpToToday(int dir) {
       if (route.empty()) loadCsv();
       if (route.empty() || waypoints.empty()) return;
@@ -534,20 +643,20 @@ class TravelMapUsermod : public Usermod {
         }
       }
 
-      // Falls Datum ausserhalb der Reise liegt, auf Start oder Ende clampen
       if (wpBefore < 0 && wpAfter >= 0) wpBefore = wpAfter;
       if (wpAfter < 0 && wpBefore >= 0) wpAfter = wpBefore;
 
       if (wpBefore >= 0 && wpAfter >= 0) {
-        uint16_t startLed = waypoints[wpBefore].led;
-        uint16_t endLed   = waypoints[wpAfter].led;
-
         int routeStartIdx = -1;
         int routeEndIdx   = -1;
+        int wpCounter = 0;
 
         for (int i = 0; i < (int)route.size(); i++) {
-          if (route[i].led == startLed && routeStartIdx < 0) routeStartIdx = i;
-          if (route[i].led == endLed) routeEndIdx = i;
+          if (route[i].isCity || i == 0 || i == (int)route.size() - 1) {
+            if (wpCounter == wpBefore) routeStartIdx = i;
+            if (wpCounter == wpAfter)  routeEndIdx = i;
+            wpCounter++;
+          }
         }
 
         if (routeStartIdx >= 0 && routeEndIdx >= 0) {
@@ -562,14 +671,15 @@ class TravelMapUsermod : public Usermod {
         }
       }
 
-      if (oledReady && display != nullptr) {
-        display->clearDisplay();
-        display->setTextSize(1);
-        display->setCursor(0, 0);
-        display->println("Kein Bereich fuer:");
-        display->setCursor(0, 16);
+      if (tftReady && display != nullptr) {
+        display->fillScreen(ST77XX_BLACK);
+        display->setTextColor(ST77XX_RED);
+        display->setTextSize(2);
+        display->setCursor(8, 24);
+        display->println("Kein Bereich:");
+        display->setTextColor(ST77XX_WHITE);
+        display->setCursor(8, 56);
         display->println(todayStr);
-        display->display();
       }
     }
 
@@ -655,7 +765,7 @@ class TravelMapUsermod : public Usermod {
       if (instance->testRunActive) {
         instance->renderTestPattern();
       } else {
-        instance->applyLedsRange(instance->litMinIdx, instance->litMaxIdx);
+        instance->applyLedsRange(instance->litMinIdx, instance->litMaxIdx, instance->currentIdx);
       }
     }
 
@@ -666,12 +776,12 @@ class TravelMapUsermod : public Usermod {
 
     void setup() {
       loadCsv();
-      if (fwdBtnPin >= 0) { pinMode(fwdBtnPin, INPUT_PULLUP); btnFwd.pin = fwdBtnPin; }
-      if (revBtnPin >= 0) { pinMode(revBtnPin, INPUT_PULLUP); btnRev.pin = revBtnPin; }
-      initOled();
+      configureButtonPin(fwdBtnPin, btnFwd);
+      configureButtonPin(revBtnPin, btnRev);
+      initTft();
       testRunPending = true;
 
-      strip.addEffect(255, &TravelMapUsermod::mode_travel_map, PSTR("Travel Map@Geschwindigkeit;Stadt (Fx),Route (Bg)"));
+      strip.addEffect(255, &TravelMapUsermod::mode_travel_map, PSTR("Travel Map@Geschwindigkeit;Stadt (Fx),Route (Bg),Schweif (Cs)"));
     }
 
     void handleOverlayDraw() {
@@ -684,7 +794,7 @@ class TravelMapUsermod : public Usermod {
       }
 
       if (playMode != MODE_IDLE || (litMinIdx >= 0 && litMaxIdx >= litMinIdx)) {
-        applyLedsRange(litMinIdx, litMaxIdx);
+        applyLedsRange(litMinIdx, litMaxIdx, currentIdx);
       }
     }
 
@@ -710,7 +820,7 @@ class TravelMapUsermod : public Usermod {
             finishTestRunAndExecutePending();
           } else {
             renderTestPattern();
-            updateOled(-1);
+            updateTft(-1);
           }
         }
         return;
@@ -718,7 +828,6 @@ class TravelMapUsermod : public Usermod {
 
       if (playMode == MODE_IDLE || route.empty()) return;
 
-      // --- Effekt: Teilroute sukzessive aufbauen -> kurz pausieren -> naechste -> am Ende 5 Min warten -> Neustart ---
       if (playMode == MODE_BUILDUP_PAUSE) {
         if (holdingEnd) {
           if (now - lastStepTime < endLoopDelayMs) return;
@@ -741,15 +850,11 @@ class TravelMapUsermod : public Usermod {
           int nextIdx = currentIdx + direction;
           if (nextIdx < 0 || nextIdx >= (int)route.size()) {
             holdingEnd = true;
+            renderRangeState(litMinIdx, litMaxIdx, currentIdx);
             return;
           }
 
           currentIdx = nextIdx;
-          if (direction > 0) {
-            renderRangeState(0, currentIdx, currentIdx);
-          } else {
-            renderRangeState(0, currentIdx - 1, currentIdx);
-          }
 
           bool reachedBoundary = (direction > 0 && route[currentIdx].isStageEnd) ||
                                  (direction < 0 && route[currentIdx].isStageStart);
@@ -761,11 +866,16 @@ class TravelMapUsermod : public Usermod {
           } else if (reachedBoundary) {
             holdingSubroute = true;
           }
+
+          if (direction > 0) {
+            renderRangeState(0, currentIdx, currentIdx);
+          } else {
+            renderRangeState(0, currentIdx - 1, currentIdx);
+          }
         }
         return;
       }
 
-      // --- Einzelschritt / Teilroute (Shortpress) oder Endlos ---
       uint16_t baseWait = defaultStepDelayMs;
       if (currentIdx >= 0 && currentIdx < (int)route.size()) {
         baseWait = route[currentIdx].pauseMs;
@@ -788,20 +898,21 @@ class TravelMapUsermod : public Usermod {
       if (playMode == MODE_SUBROUTE) {
         if (nextIdx < 0 || nextIdx >= (int)route.size()) {
           playMode = MODE_IDLE;
+          renderRangeState(litMinIdx, litMaxIdx, currentIdx);
           return;
         }
 
         currentIdx = nextIdx;
         if (direction > 0) {
-          renderRangeState(0, currentIdx, currentIdx);
           if (route[currentIdx].isStageEnd) {
             playMode = MODE_IDLE;
           }
+          renderRangeState(0, currentIdx, currentIdx);
         } else {
-          renderRangeState(0, currentIdx - 1, currentIdx);
           if (route[currentIdx].isStageStart) {
             playMode = MODE_IDLE;
           }
+          renderRangeState(0, currentIdx - 1, currentIdx);
         }
       }
     }
@@ -840,12 +951,20 @@ class TravelMapUsermod : public Usermod {
       top[FPSTR("Aktiv")] = enabled;
       top[FPSTR("ButtonVorwaertsGPIO")] = fwdBtnPin;
       top[FPSTR("ButtonRueckwaertsGPIO")] = revBtnPin;
-      top[FPSTR("OLEDAktiv")] = oledEnabled;
-      top[FPSTR("OLEDSdaGPIO")] = oledSda;
-      top[FPSTR("OLEDSclGPIO")] = oledScl;
+
+      top[FPSTR("TFTAktiv")] = tftEnabled;
+      top[FPSTR("TFTMosiGPIO")] = tftMosi;
+      top[FPSTR("TFTSclkGPIO")] = tftSclk;
+      top[FPSTR("TFTCsGPIO")] = tftCs;
+      top[FPSTR("TFTDcGPIO")] = tftDc;
+      top[FPSTR("TFTRstGPIO")] = tftRst;
+      top[FPSTR("TFTBacklightGPIO")] = tftBl;
+      top[FPSTR("TFTRotation")] = tftRotation;
+
       top[FPSTR("StandardSchrittMs")] = defaultStepDelayMs;
       top[FPSTR("TeilroutenPauseMs")] = subrouteHoldMs;
       top[FPSTR("EndeNeustartMs")] = endLoopDelayMs;
+      top[FPSTR("SchweifLaenge")] = tailLength;
       top[FPSTR("CSVPfad")] = csvPath;
     }
 
@@ -856,17 +975,25 @@ class TravelMapUsermod : public Usermod {
       enabled            = top[FPSTR("Aktiv")] | enabled;
       fwdBtnPin          = top[FPSTR("ButtonVorwaertsGPIO")] | fwdBtnPin;
       revBtnPin          = top[FPSTR("ButtonRueckwaertsGPIO")] | revBtnPin;
-      oledEnabled        = top[FPSTR("OLEDAktiv")] | oledEnabled;
-      oledSda            = top[FPSTR("OLEDSdaGPIO")] | oledSda;
-      oledScl            = top[FPSTR("OLEDSclGPIO")] | oledScl;
+
+      tftEnabled         = top[FPSTR("TFTAktiv")] | tftEnabled;
+      tftMosi            = top[FPSTR("TFTMosiGPIO")] | tftMosi;
+      tftSclk            = top[FPSTR("TFTSclkGPIO")] | tftSclk;
+      tftCs              = top[FPSTR("TFTCsGPIO")] | tftCs;
+      tftDc              = top[FPSTR("TFTDcGPIO")] | tftDc;
+      tftRst             = top[FPSTR("TFTRstGPIO")] | tftRst;
+      tftBl              = top[FPSTR("TFTBacklightGPIO")] | tftBl;
+      tftRotation        = top[FPSTR("TFTRotation")] | tftRotation;
+
       defaultStepDelayMs = top[FPSTR("StandardSchrittMs")] | defaultStepDelayMs;
       subrouteHoldMs     = top[FPSTR("TeilroutenPauseMs")] | subrouteHoldMs;
       endLoopDelayMs     = top[FPSTR("EndeNeustartMs")] | endLoopDelayMs;
+      tailLength         = top[FPSTR("SchweifLaenge")] | tailLength;
       csvPath            = top[FPSTR("CSVPfad")] | csvPath;
 
-      if (fwdBtnPin >= 0) { pinMode(fwdBtnPin, INPUT_PULLUP); btnFwd.pin = fwdBtnPin; }
-      if (revBtnPin >= 0) { pinMode(revBtnPin, INPUT_PULLUP); btnRev.pin = revBtnPin; }
-      initOled();
+      configureButtonPin(fwdBtnPin, btnFwd);
+      configureButtonPin(revBtnPin, btnRev);
+      initTft();
       loadCsv();
       return true;
     }
