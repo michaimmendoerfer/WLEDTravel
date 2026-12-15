@@ -243,7 +243,7 @@ class TravelMapUsermod : public Usermod {
       display->print(p.date);
 
       String ledInfo = String(p.led + 1);
-      display->setTextColor(ST77XX_LIGHTGREY);
+      display->setTextColor(0xC618);
       display->setCursor(display->width() - (ledInfo.length() * 12) - 8, 6);
       display->print(ledInfo);
 
