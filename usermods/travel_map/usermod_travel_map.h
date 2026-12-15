@@ -45,7 +45,7 @@ class TravelMapUsermod : public Usermod {
     int8_t revBtnPin = 0;
 
     // --- Eingebautes TFT ST7789 (240x135, SPI) auf dem TTGO T-Display ---
-    bool tftEnabled = true;
+    bool tftEnabled = false;
     int8_t tftMosi = 19;
     int8_t tftSclk = 18;
     int8_t tftCs   = 5;
