@@ -6,9 +6,9 @@
 #define NO_ADAFRUIT_SSD1306_COLOR_COMPATIBILITY
 #include <Adafruit_SSD1306.h>
 
-struct RoutePoint {
+struct CsvWaypoint {
   uint16_t id;
-  uint16_t led;
+  uint16_t led; // 0-basierter WLED-Index
   String date;
   String place;
   bool isStart;
@@ -16,6 +16,19 @@ struct RoutePoint {
   String lon;
   String lat;
   uint16_t pauseMs;
+};
+
+struct RenderStep {
+  uint16_t led;
+  String date;
+  String place;
+  bool isCity;        // true = CSV-Punkt mit Ortsname (Fx-Farbe), false = Zwischen-LED (Bg-Farbe)
+  bool isStageStart;
+  bool isStageEnd;
+  String lon;
+  String lat;
+  uint16_t pauseMs;
+  int stageIndex;     // Index der Etappe (0..N-1)
 };
 
 enum PlayMode {
@@ -42,11 +55,12 @@ class TravelMapUsermod : public Usermod {
     // --- Laufzeitvariablen ---
     Adafruit_SSD1306* display = nullptr;
     bool oledReady = false;
-    std::vector<RoutePoint> route;
+    std::vector<CsvWaypoint> waypoints;
+    std::vector<RenderStep> route;
 
     int currentIdx = -1;
+    int litMinIdx = -1;
     int litMaxIdx = -1;
-    bool singlePixelMode = false;
     PlayMode playMode = MODE_IDLE;
     int direction = 1; // 1 = vorwaerts, -1 = rueckwaerts
     unsigned long lastStepTime = 0;
@@ -117,6 +131,18 @@ class TravelMapUsermod : public Usermod {
       return s;
     }
 
+    // Wandelt "TT.MM.JJJJ" in eine vergleichbare Zahl JJJJMMTT um (z.B. 20251106)
+    long dateToComparable(const String& d) {
+      int p1 = d.indexOf('.');
+      int p2 = (p1 >= 0) ? d.indexOf('.', p1 + 1) : -1;
+      if (p1 < 0 || p2 < 0) return -1;
+      long dayVal   = d.substring(0, p1).toInt();
+      long monthVal = d.substring(p1 + 1, p2).toInt();
+      long yearVal  = d.substring(p2 + 1).toInt();
+      if (yearVal < 100) yearVal += 2000;
+      return yearVal * 10000L + monthVal * 100L + dayVal;
+    }
+
     void initOled() {
       if (display != nullptr) {
         delete display;
@@ -136,7 +162,9 @@ class TravelMapUsermod : public Usermod {
         display->setCursor(0, 0);
         display->println("TravelMap bereit");
         display->setCursor(0, 14);
-        display->print("Punkte: ");
+        display->print("Etappen: ");
+        display->print(waypoints.size());
+        display->print(" LEDs: ");
         display->println(route.size());
         display->display();
       }
@@ -166,7 +194,7 @@ class TravelMapUsermod : public Usermod {
         return;
       }
 
-      const RoutePoint& p = route[idx];
+      const RenderStep& p = route[idx];
       display->setTextSize(1);
       display->setCursor(0, 0);
       display->print("Datum: ");
@@ -187,8 +215,72 @@ class TravelMapUsermod : public Usermod {
       display->display();
     }
 
-    void loadCsv() {
+    // Erzeugt aus den CSV-Eckpunkten (Start & Ende) automatisch alle Zwischen-LEDs
+    void expandWaypointsToRoute() {
       route.clear();
+      if (waypoints.empty()) return;
+
+      int stageCounter = 0;
+
+      for (size_t w = 0; w < waypoints.size(); w++) {
+        const CsvWaypoint& curr = waypoints[w];
+
+        // 1. Den CSV-Punkt selbst hinzufuegen
+        RenderStep rs;
+        rs.led          = curr.led;
+        rs.date         = curr.date;
+        rs.place        = curr.place;
+        rs.isCity       = (curr.place.length() > 0);
+        rs.isStageStart = curr.isStart;
+        rs.isStageEnd   = curr.isEnd;
+        rs.lon          = curr.lon;
+        rs.lat          = curr.lat;
+        rs.pauseMs      = curr.pauseMs;
+        rs.stageIndex   = stageCounter;
+        route.push_back(rs);
+
+        // 2. Falls es einen naechsten CSV-Punkt gibt: fehlende LEDs dazwischen auffuellen
+        if (w + 1 < waypoints.size()) {
+          const CsvWaypoint& next = waypoints[w + 1];
+          int diff = (int)next.led - (int)curr.led;
+          int stepSign = (diff > 0) ? 1 : ((diff < 0) ? -1 : 0);
+          int gapCount = abs(diff) - 1;
+
+          // Pruefen, ob zwischen curr und next eine geschlossene Etappe liegt oder ein Uebergang zur naechsten Teilroute
+          // Wenn curr.isStart && !curr.isEnd, gehoert der Zwischenraum direkt zu dieser Teilroute -> next bildet das Etappen-Ende.
+          // Wenn curr.isEnd && next.isStart, ist curr bereits Etappen-Ende und die Zwischen-LEDs fuehren bis kurz vor next.
+          bool fillBelongsToNewStage = (curr.isEnd && next.isStart);
+
+          if (gapCount > 0) {
+            uint16_t interpPause = (curr.pauseMs > 0) ? curr.pauseMs : defaultStepDelayMs;
+            for (int k = 1; k <= gapCount; k++) {
+              RenderStep mid;
+              mid.led          = (uint16_t)((int)curr.led + k * stepSign);
+              // Erste Haelfte traegt das Datum des Startpunkts, zweite Haelfte das Datum des Zielpunkts
+              mid.date         = (k <= (gapCount / 2)) ? curr.date : next.date;
+              mid.place        = "";
+              mid.isCity       = false;
+              mid.isStageStart = (fillBelongsToNewStage && k == 1);
+              mid.isStageEnd   = false;
+              mid.lon          = "";
+              mid.lat          = "";
+              mid.pauseMs      = interpPause;
+              mid.stageIndex   = fillBelongsToNewStage ? (stageCounter + 1) : stageCounter;
+              route.push_back(mid);
+            }
+          }
+
+          if (curr.isEnd) {
+            stageCounter++;
+          }
+        }
+      }
+    }
+
+    void loadCsv() {
+      waypoints.clear();
+      route.clear();
+
       String path = csvPath;
       path.trim();
       if (!path.startsWith("/")) path = "/" + path;
@@ -219,6 +311,7 @@ class TravelMapUsermod : public Usermod {
           if (lower.startsWith("id") || lower.indexOf("lednummer") >= 0) continue;
         }
 
+        // 0:ID | 1:LedNummer | 2:Datum | 3:Ortsname | 4:istStart | 5:istEnde | 6:Laengengrad | 7:Breitengrad | 8:Pause
         int p[8];
         int lastPos = -1;
         bool valid = true;
@@ -229,28 +322,30 @@ class TravelMapUsermod : public Usermod {
         }
         if (!valid) continue;
 
-        RoutePoint rp;
-        rp.id      = (uint16_t)line.substring(0, p[0]).toInt();
+        CsvWaypoint wp;
+        wp.id      = (uint16_t)line.substring(0, p[0]).toInt();
         int rawLed = line.substring(p[0] + 1, p[1]).toInt();
-        rp.led     = (rawLed > 0) ? (uint16_t)(rawLed - 1) : 0;
+        wp.led     = (rawLed > 0) ? (uint16_t)(rawLed - 1) : 0;
 
-        rp.date    = line.substring(p[1] + 1, p[2]); rp.date.trim();
-        rp.place   = line.substring(p[2] + 1, p[3]); rp.place.trim();
-        rp.isStart = parseBool(line.substring(p[3] + 1, p[4]));
-        rp.isEnd   = parseBool(line.substring(p[4] + 1, p[5]));
-        rp.lon     = normalizeCoord(line.substring(p[5] + 1, p[6]));
-        rp.lat     = normalizeCoord(line.substring(p[6] + 1, p[7]));
+        wp.date    = line.substring(p[1] + 1, p[2]); wp.date.trim();
+        wp.place   = line.substring(p[2] + 1, p[3]); wp.place.trim();
+        wp.isStart = parseBool(line.substring(p[3] + 1, p[4]));
+        wp.isEnd   = parseBool(line.substring(p[4] + 1, p[5]));
+        wp.lon     = normalizeCoord(line.substring(p[5] + 1, p[6]));
+        wp.lat     = normalizeCoord(line.substring(p[6] + 1, p[7]));
 
         String pauseStr = line.substring(p[7] + 1);
         pauseStr.trim();
-        rp.pauseMs = pauseStr.length() > 0 ? (uint16_t)pauseStr.toInt() : defaultStepDelayMs;
+        wp.pauseMs = pauseStr.length() > 0 ? (uint16_t)pauseStr.toInt() : defaultStepDelayMs;
 
-        route.push_back(rp);
+        waypoints.push_back(wp);
       }
       f.close();
+
+      expandWaypointsToRoute();
     }
 
-    uint32_t getPointColor(const RoutePoint& rp) {
+    uint32_t getPointColor(const RenderStep& rs) {
       Segment& seg = strip.getMainSegment();
       uint32_t fxColor = seg.colors[0];
       uint32_t bgColor = seg.colors[1];
@@ -259,17 +354,15 @@ class TravelMapUsermod : public Usermod {
         fxColor = RGBW32(255, 0, 0, 0);     // Staedte: Rot
       }
       if ((bgColor & 0x00FFFFFF) == 0) {
-        bgColor = RGBW32(255, 255, 255, 0); // Route: Weiss
+        bgColor = RGBW32(255, 255, 255, 0); // Zwischen-LEDs / Route: Weiss
       }
 
-      if (rp.place.length() > 0) {
+      if (rs.isCity) {
         return fxColor;
       }
       return bgColor;
     }
 
-    // Schreibt die Pixel sowohl ueber strip.setPixelColor als auch ueber seg.setPixelColor,
-    // damit WLEDs Peek-Vorschau und alle Busse die Pixel garantiert uebernehmen.
     void writePixelAllLayers(uint16_t idx, uint32_t color) {
       uint16_t total = strip.getLengthTotal();
       if (idx >= total) return;
@@ -306,34 +399,25 @@ class TravelMapUsermod : public Usermod {
       }
     }
 
-    void applyLedsToStrip(int maxIdx, bool singleOnly) {
+    void applyLedsRange(int minIdx, int maxIdx) {
       if (testRunActive) {
         renderTestPattern();
         return;
       }
 
       clearAllLeds();
-      if (maxIdx >= 0 && maxIdx < (int)route.size()) {
-        if (singleOnly) {
-          writePixelAllLayers(route[maxIdx].led, getPointColor(route[maxIdx]));
-        } else {
-          for (int i = 0; i <= maxIdx; i++) {
-            writePixelAllLayers(route[i].led, getPointColor(route[i]));
-          }
+      if (minIdx >= 0 && maxIdx >= minIdx && maxIdx < (int)route.size()) {
+        for (int i = minIdx; i <= maxIdx; i++) {
+          writePixelAllLayers(route[i].led, getPointColor(route[i]));
         }
       }
     }
 
-    void renderRouteState(int maxIdx, int oledIdx) {
-      singlePixelMode = false;
-      applyLedsToStrip(maxIdx, false);
+    void renderRangeState(int minIdx, int maxIdx, int oledIdx) {
+      litMinIdx = minIdx;
+      litMaxIdx = maxIdx;
+      applyLedsRange(litMinIdx, litMaxIdx);
       updateOled(oledIdx);
-    }
-
-    void renderSinglePixel(int targetIdx) {
-      singlePixelMode = true;
-      applyLedsToStrip(targetIdx, true);
-      updateOled(targetIdx);
     }
 
     uint32_t getScaledStepDelay(uint16_t baseMs) {
@@ -386,37 +470,41 @@ class TravelMapUsermod : public Usermod {
 
       if (direction > 0) {
         currentIdx = 0;
-        litMaxIdx = 0;
-        if (route[0].isEnd && route.size() > 1) {
+        renderRangeState(0, 0, 0);
+        if (route[0].isStageEnd && route.size() > 1) {
           holdingSubroute = true;
         }
       } else {
-        currentIdx = (int)route.size() - 1;
-        litMaxIdx = (int)route.size() - 1;
+        int last = (int)route.size() - 1;
+        currentIdx = last;
+        renderRangeState(0, last, last);
       }
       lastStepTime = millis();
-      renderRouteState(litMaxIdx, currentIdx);
     }
 
     void executeSubrouteAction(int dir) {
       playMode = MODE_SUBROUTE;
       if (dir > 0) {
-        if (currentIdx >= (int)route.size() - 1) {
+        if (currentIdx >= (int)route.size() - 1 || litMinIdx > 0) {
           currentIdx = -1;
+          litMinIdx = 0;
           litMaxIdx = -1;
         }
       } else {
-        if (currentIdx <= 0) {
+        if (currentIdx <= 0 || litMinIdx > 0) {
           currentIdx = (int)route.size();
+          litMinIdx = 0;
           litMaxIdx = (int)route.size() - 1;
         }
       }
       lastStepTime = 0;
     }
 
+    // Doppelklick: Heutiges Datum in den CSV-Eckpunkten suchen.
+    // Findet die beiden angrenzenden Punkte (<= heute und >= heute) und beleuchtet beide Punkte inkl. aller LEDs dazwischen.
     void jumpToToday(int dir) {
       if (route.empty()) loadCsv();
-      if (route.empty()) return;
+      if (route.empty() || waypoints.empty()) return;
 
       if (bri == 0) {
         bri = 180;
@@ -426,30 +514,59 @@ class TravelMapUsermod : public Usermod {
       playMode = MODE_IDLE;
       holdingSubroute = false;
       holdingEnd = false;
+
       char todayBuf[16];
       snprintf(todayBuf, sizeof(todayBuf), "%02d.%02d.%04d", day(localTime), month(localTime), year(localTime));
       String todayStr(todayBuf);
+      long todayNum = dateToComparable(todayStr);
 
-      int found = -1;
-      if (dir > 0) {
-        for (int i = 0; i < (int)route.size(); i++) {
-          if (route[i].date == todayStr) { found = i; break; }
+      int wpBefore = -1;
+      int wpAfter  = -1;
+
+      for (int i = 0; i < (int)waypoints.size(); i++) {
+        long wpNum = dateToComparable(waypoints[i].date);
+        if (wpNum < 0) continue;
+        if (wpNum <= todayNum) {
+          wpBefore = i;
         }
-      } else {
-        for (int i = (int)route.size() - 1; i >= 0; i--) {
-          if (route[i].date == todayStr) { found = i; break; }
+        if (wpNum >= todayNum && wpAfter < 0) {
+          wpAfter = i;
         }
       }
 
-      if (found >= 0) {
-        currentIdx = found;
-        litMaxIdx = found;
-        renderSinglePixel(currentIdx);
-      } else if (oledReady && display != nullptr) {
+      // Falls Datum ausserhalb der Reise liegt, auf Start oder Ende clampen
+      if (wpBefore < 0 && wpAfter >= 0) wpBefore = wpAfter;
+      if (wpAfter < 0 && wpBefore >= 0) wpAfter = wpBefore;
+
+      if (wpBefore >= 0 && wpAfter >= 0) {
+        uint16_t startLed = waypoints[wpBefore].led;
+        uint16_t endLed   = waypoints[wpAfter].led;
+
+        int routeStartIdx = -1;
+        int routeEndIdx   = -1;
+
+        for (int i = 0; i < (int)route.size(); i++) {
+          if (route[i].led == startLed && routeStartIdx < 0) routeStartIdx = i;
+          if (route[i].led == endLed) routeEndIdx = i;
+        }
+
+        if (routeStartIdx >= 0 && routeEndIdx >= 0) {
+          if (routeStartIdx > routeEndIdx) {
+            int tmp = routeStartIdx;
+            routeStartIdx = routeEndIdx;
+            routeEndIdx = tmp;
+          }
+          currentIdx = (dir >= 0) ? routeEndIdx : routeStartIdx;
+          renderRangeState(routeStartIdx, routeEndIdx, currentIdx);
+          return;
+        }
+      }
+
+      if (oledReady && display != nullptr) {
         display->clearDisplay();
         display->setTextSize(1);
         display->setCursor(0, 0);
-        display->println("Datum nicht in CSV:");
+        display->println("Kein Bereich fuer:");
         display->setCursor(0, 16);
         display->println(todayStr);
         display->display();
@@ -464,7 +581,6 @@ class TravelMapUsermod : public Usermod {
       holdingSubroute = false;
       holdingEnd = false;
 
-      // Beim ersten Taster-Event nach Boot/Reset zuerst den LED-Testlauf starten
       if (testRunPending) {
         testRunPending = false;
         beginTestRun(dir, actionType);
@@ -525,14 +641,12 @@ class TravelMapUsermod : public Usermod {
       }
     }
 
-    // --- WLED Effekt-Callback: WLED ruft direkt danach selbst strip.show() & Peek-Update auf ---
     static void mode_travel_map(void) {
       if (instance == nullptr) return;
       instance->lastEffectCall = millis();
 
       if (!instance->effectActive) {
         instance->effectActive = true;
-        // Beim Auswaehlen des Effekts immer zuerst den kurzen Testlauf starten
         instance->testRunPending = false;
         instance->beginTestRun(1, 0);
         return;
@@ -541,7 +655,7 @@ class TravelMapUsermod : public Usermod {
       if (instance->testRunActive) {
         instance->renderTestPattern();
       } else {
-        instance->applyLedsToStrip(instance->litMaxIdx, instance->singlePixelMode);
+        instance->applyLedsRange(instance->litMinIdx, instance->litMaxIdx);
       }
     }
 
@@ -560,20 +674,17 @@ class TravelMapUsermod : public Usermod {
       strip.addEffect(255, &TravelMapUsermod::mode_travel_map, PSTR("Travel Map@Geschwindigkeit;Stadt (Fx),Route (Bg)"));
     }
 
-    // WICHTIG: handleOverlayDraw() wird von WLED NACH der normalen Effekt-Engine
-    // und UNMITTELBAR VOR strip.show() und der Peek-Anzeige aufgerufen!
-    // Dadurch ueberschreibt kein anderer Effekt (wie Solid) unsere Pixel mehr.
     void handleOverlayDraw() {
       if (!enabled) return;
-      if (effectActive) return; // Im Effekt-Modus zeichnet bereits mode_travel_map()
+      if (effectActive) return;
 
       if (testRunActive) {
         renderTestPattern();
         return;
       }
 
-      if (playMode != MODE_IDLE || litMaxIdx >= 0) {
-        applyLedsToStrip(litMaxIdx, singlePixelMode);
+      if (playMode != MODE_IDLE || (litMinIdx >= 0 && litMaxIdx >= litMinIdx)) {
+        applyLedsRange(litMinIdx, litMaxIdx);
       }
     }
 
@@ -591,7 +702,6 @@ class TravelMapUsermod : public Usermod {
 
       unsigned long now = millis();
 
-      // --- Testlauf abarbeiten (4 Farben je 450 ms = ~1,8 Sekunden Gesamtdauer) ---
       if (testRunActive) {
         if (now - testLastSwitch >= 450) {
           testLastSwitch = now;
@@ -636,15 +746,13 @@ class TravelMapUsermod : public Usermod {
 
           currentIdx = nextIdx;
           if (direction > 0) {
-            litMaxIdx = currentIdx;
-            renderRouteState(litMaxIdx, currentIdx);
+            renderRangeState(0, currentIdx, currentIdx);
           } else {
-            litMaxIdx = currentIdx - 1;
-            renderRouteState(litMaxIdx, currentIdx);
+            renderRangeState(0, currentIdx - 1, currentIdx);
           }
 
-          bool reachedBoundary = (direction > 0 && route[currentIdx].isEnd) ||
-                                 (direction < 0 && route[currentIdx].isStart);
+          bool reachedBoundary = (direction > 0 && route[currentIdx].isStageEnd) ||
+                                 (direction < 0 && route[currentIdx].isStageStart);
           bool isLastOverall   = (direction > 0 && currentIdx == (int)route.size() - 1) ||
                                  (direction < 0 && currentIdx == 0);
 
@@ -673,8 +781,7 @@ class TravelMapUsermod : public Usermod {
         if (nextIdx >= (int)route.size()) nextIdx = 0;
         if (nextIdx < 0) nextIdx = (int)route.size() - 1;
         currentIdx = nextIdx;
-        litMaxIdx = currentIdx;
-        renderRouteState(litMaxIdx, currentIdx);
+        renderRangeState(0, currentIdx, currentIdx);
         return;
       }
 
@@ -686,15 +793,13 @@ class TravelMapUsermod : public Usermod {
 
         currentIdx = nextIdx;
         if (direction > 0) {
-          litMaxIdx = currentIdx;
-          renderRouteState(litMaxIdx, currentIdx);
-          if (route[currentIdx].isEnd) {
+          renderRangeState(0, currentIdx, currentIdx);
+          if (route[currentIdx].isStageEnd) {
             playMode = MODE_IDLE;
           }
         } else {
-          litMaxIdx = currentIdx - 1;
-          renderRouteState(litMaxIdx, currentIdx);
-          if (route[currentIdx].isStart) {
+          renderRangeState(0, currentIdx - 1, currentIdx);
+          if (route[currentIdx].isStageStart) {
             playMode = MODE_IDLE;
           }
         }
@@ -770,8 +875,11 @@ class TravelMapUsermod : public Usermod {
       JsonObject user = root[FPSTR("u")];
       if (user.isNull()) user = root.createNestedObject(FPSTR("u"));
 
-      JsonArray countArr = user.createNestedArray(FPSTR("TravelMap Punkte"));
-      countArr.add(route.size());
+      JsonArray wpArr = user.createNestedArray(FPSTR("TravelMap CSV-Punkte"));
+      wpArr.add(waypoints.size());
+
+      JsonArray ledArr = user.createNestedArray(FPSTR("TravelMap Gesamt-LEDs"));
+      ledArr.add(route.size());
 
       JsonArray modeArr = user.createNestedArray(FPSTR("TravelMap Status"));
       if (testRunActive) modeArr.add("Testlauf aktiv");
